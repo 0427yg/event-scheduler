@@ -1,0 +1,942 @@
+// イベント開会日程調整アプリ（Cloudflare Workers + D1）
+// HTMLページの配信とAPIを1つのWorkerで行う。
+
+const LIMITS = {
+  eventName: 100, // 文字
+  label: 60, // 文字
+  personName: 40, // 文字
+  candidates: 30, // 1イベントの候補日数
+  responses: 200, // 1イベントの回答者数
+  bodyBytes: 32 * 1024,
+};
+
+const ANSWER_VALUES = ["○", "△", "×"];
+
+// 紛らわしい文字（l, o, 0, 1）を除いた32文字。256が32で割り切れるため偏りは出ない。
+// 記号を含まないので、メールやチャットの自動リンクで末尾が欠けることもない。
+const ID_ALPHABET = "abcdefghijkmnpqrstuvwxyz23456789";
+const EVENT_ID_LENGTH = 26; // 130ビット
+const ADMIN_TOKEN_LENGTH = 40; // 200ビット
+const ROW_ID_LENGTH = 16; // 80ビット（候補日・回答の内部ID）
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const isApi = url.pathname === "/api" || url.pathname.startsWith("/api/");
+    try {
+      return isApi ? await handleApi(request, env, url) : handlePage(request, url);
+    } catch (err) {
+      if (err instanceof HttpError) {
+        return json({ error: err.message, code: err.code }, err.status, err.headers);
+      }
+      console.error(err);
+      return json(
+        { error: "サーバーでエラーが発生しました。時間をおいて再度お試しください。", code: "internal_error" },
+        500,
+      );
+    }
+  },
+};
+
+// ---------------------------------------------------------------------------
+// 共通処理
+// ---------------------------------------------------------------------------
+
+class HttpError extends Error {
+  constructor(status, code, message, headers = {}) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.headers = headers;
+  }
+}
+
+const badRequest = (message) => new HttpError(400, "invalid_request", message);
+const eventNotFound = () =>
+  new HttpError(404, "event_not_found", "イベントが見つかりません。URLをご確認ください。");
+
+function json(data, status = 200, headers = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      ...headers,
+    },
+  });
+}
+
+function randomString(length) {
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  return Array.from(bytes, (b) => ID_ALPHABET[b % ID_ALPHABET.length]).join("");
+}
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function isValidAdminToken(token, storedHash) {
+  if (!token) return false;
+  const hash = await sha256Hex(token);
+  if (hash.length !== storedHash.length) return false;
+  let diff = 0;
+  for (let i = 0; i < hash.length; i++) {
+    diff |= hash.charCodeAt(i) ^ storedHash.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function readJsonObject(request) {
+  const tooLarge = () => new HttpError(413, "too_large", "送信データが大きすぎます。");
+  if (Number(request.headers.get("Content-Length")) > LIMITS.bodyBytes) throw tooLarge();
+  const buffer = await request.arrayBuffer();
+  if (buffer.byteLength > LIMITS.bodyBytes) throw tooLarge();
+
+  let body;
+  try {
+    body = JSON.parse(new TextDecoder().decode(buffer));
+  } catch {
+    throw badRequest("送信データの形式（JSON）が正しくありません。");
+  }
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    throw badRequest("送信データはJSONオブジェクトで指定してください。");
+  }
+  return body;
+}
+
+// 文字列を検証し、前後の空白を除いて連続する空白・改行を1つにまとめる
+function cleanText(value, fieldName, maxLength) {
+  if (value !== undefined && value !== null && typeof value !== "string") {
+    throw badRequest(`${fieldName}は文字列で指定してください。`);
+  }
+  const text = (value ?? "").normalize("NFC").replace(/\s+/g, " ").trim();
+  if (!text) throw badRequest(`${fieldName}を入力してください。`);
+  if ([...text].length > maxLength) {
+    throw badRequest(`${fieldName}は${maxLength}文字以内で入力してください。`);
+  }
+  return text;
+}
+
+// ---------------------------------------------------------------------------
+// API
+// ---------------------------------------------------------------------------
+
+async function handleApi(request, env, url) {
+  const { pathname } = url;
+
+  if (pathname === "/api/events") {
+    requireMethod(request, "POST");
+    return createEvent(request, env, url);
+  }
+
+  const match = pathname.match(/^\/api\/events\/([a-z0-9]+)(?:\/(responses|decide))?$/);
+  if (!match) throw new HttpError(404, "not_found", "指定されたAPIは存在しません。");
+
+  const [, eventId, action] = match;
+  if (!action) {
+    requireMethod(request, "GET");
+    return getEvent(request, env, eventId);
+  }
+  requireMethod(request, "POST");
+  return action === "responses"
+    ? createResponse(request, env, eventId)
+    : decideEvent(request, env, eventId);
+}
+
+function requireMethod(request, method) {
+  if (request.method !== method) {
+    throw new HttpError(405, "method_not_allowed", "このメソッドは使用できません。", { Allow: method });
+  }
+}
+
+// POST /api/events  { name, candidates: [label, ...] }
+async function createEvent(request, env, url) {
+  const body = await readJsonObject(request);
+  const name = cleanText(body.name, "イベント名", LIMITS.eventName);
+
+  if (!Array.isArray(body.candidates) || body.candidates.length === 0) {
+    throw badRequest("候補日を1つ以上入力してください。");
+  }
+  if (body.candidates.length > LIMITS.candidates) {
+    throw badRequest(`候補日は${LIMITS.candidates}個以内にしてください。`);
+  }
+  const labels = body.candidates.map((label) => cleanText(label, "候補日", LIMITS.label));
+  if (new Set(labels).size !== labels.length) {
+    throw badRequest("同じ候補日が重複しています。");
+  }
+
+  const id = randomString(EVENT_ID_LENGTH);
+  const adminToken = randomString(ADMIN_TOKEN_LENGTH);
+  const candidates = labels.map((label) => ({ id: randomString(ROW_ID_LENGTH), label }));
+
+  // 複数行は json_each でまとめて挿入し、D1のクエリ数・バインド数の上限を避ける。
+  // batch は1つのトランザクションとして実行される。
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT INTO events (id, name, admin_token_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
+    ).bind(id, name, await sha256Hex(adminToken), new Date().toISOString()),
+    env.DB.prepare(
+      `INSERT INTO candidates (id, event_id, label, sort_order)
+       SELECT json_extract(value, '$.id'), ?1, json_extract(value, '$.label'), key
+       FROM json_each(?2)`,
+    ).bind(id, JSON.stringify(candidates)),
+  ]);
+
+  const participantUrl = `${url.origin}/e/${id}`;
+  return json(
+    { id, adminToken, participantUrl, adminUrl: `${participantUrl}?admin=${adminToken}` },
+    201,
+  );
+}
+
+// GET /api/events/:id  （X-Admin-Token ヘッダーがあれば isAdmin を判定）
+async function getEvent(request, env, eventId) {
+  const [eventResult, candidateResult, responseResult, answerResult] = await env.DB.batch([
+    env.DB.prepare("SELECT * FROM events WHERE id = ?1").bind(eventId),
+    env.DB.prepare(
+      "SELECT id, label FROM candidates WHERE event_id = ?1 ORDER BY sort_order",
+    ).bind(eventId),
+    env.DB.prepare(
+      "SELECT id, name FROM responses WHERE event_id = ?1 ORDER BY created_at, id",
+    ).bind(eventId),
+    env.DB.prepare(
+      `SELECT a.response_id, a.candidate_id, a.value
+       FROM responses r JOIN answers a ON a.response_id = r.id
+       WHERE r.event_id = ?1`,
+    ).bind(eventId),
+  ]);
+
+  const event = eventResult.results[0];
+  if (!event) throw eventNotFound();
+
+  const counts = new Map(
+    candidateResult.results.map((c) => [c.id, { "○": 0, "△": 0, "×": 0 }]),
+  );
+  const answersByResponse = new Map(responseResult.results.map((r) => [r.id, {}]));
+  for (const a of answerResult.results) {
+    answersByResponse.get(a.response_id)[a.candidate_id] = a.value;
+    counts.get(a.candidate_id)[a.value]++;
+  }
+  const maxYes = Math.max(0, ...Array.from(counts.values(), (c) => c["○"]));
+
+  return json({
+    id: event.id,
+    name: event.name,
+    createdAt: event.created_at,
+    decidedCandidateId: event.decided_candidate_id,
+    isAdmin: await isValidAdminToken(request.headers.get("X-Admin-Token"), event.admin_token_hash),
+    candidates: candidateResult.results.map((c) => {
+      const count = counts.get(c.id);
+      return {
+        id: c.id,
+        label: c.label,
+        yes: count["○"],
+        maybe: count["△"],
+        no: count["×"],
+        isBest: maxYes > 0 && count["○"] === maxYes,
+      };
+    }),
+    responses: responseResult.results.map((r) => ({
+      id: r.id,
+      name: r.name,
+      answers: answersByResponse.get(r.id),
+    })),
+  });
+}
+
+// POST /api/events/:id/responses  { name, answers: { 候補日ID: "○"|"△"|"×" }, overwrite?: true }
+async function createResponse(request, env, eventId) {
+  const body = await readJsonObject(request);
+
+  const [eventResult, candidateResult] = await env.DB.batch([
+    env.DB.prepare("SELECT id FROM events WHERE id = ?1").bind(eventId),
+    env.DB.prepare("SELECT id FROM candidates WHERE event_id = ?1").bind(eventId),
+  ]);
+  if (!eventResult.results[0]) throw eventNotFound();
+
+  const name = cleanText(body.name, "お名前", LIMITS.personName);
+  const { answers } = body;
+  if (answers === null || typeof answers !== "object" || Array.isArray(answers)) {
+    throw badRequest("候補日ごとの回答を指定してください。");
+  }
+  const candidateIds = new Set(candidateResult.results.map((c) => c.id));
+  const entries = Object.entries(answers);
+  for (const [candidateId, value] of entries) {
+    if (!candidateIds.has(candidateId)) throw badRequest("存在しない候補日が指定されています。");
+    if (!ANSWER_VALUES.includes(value)) {
+      throw badRequest("回答は「○」「△」「×」のいずれかで指定してください。");
+    }
+  }
+  if (entries.length !== candidateIds.size) {
+    throw badRequest("すべての候補日に○・△・×で回答してください。");
+  }
+
+  const duplicateName = () =>
+    new HttpError(409, "duplicate_name", `「${name}」さんの回答はすでに登録されています。`);
+  const existing = await env.DB.prepare("SELECT id FROM responses WHERE event_id = ?1 AND name = ?2")
+    .bind(eventId, name)
+    .first();
+  if (existing && body.overwrite !== true) throw duplicateName();
+
+  const responseId = existing ? existing.id : randomString(ROW_ID_LENGTH);
+  const statements = [];
+  if (existing) {
+    statements.push(env.DB.prepare("DELETE FROM answers WHERE response_id = ?1").bind(responseId));
+  } else {
+    const { count } = await env.DB.prepare(
+      "SELECT COUNT(*) AS count FROM responses WHERE event_id = ?1",
+    )
+      .bind(eventId)
+      .first();
+    if (count >= LIMITS.responses) {
+      throw new HttpError(
+        409,
+        "too_many_responses",
+        `回答者数が上限（${LIMITS.responses}人）に達しています。`,
+      );
+    }
+    statements.push(
+      env.DB.prepare(
+        "INSERT INTO responses (id, event_id, name, created_at) VALUES (?1, ?2, ?3, ?4)",
+      ).bind(responseId, eventId, name, new Date().toISOString()),
+    );
+  }
+  statements.push(
+    env.DB.prepare(
+      `INSERT INTO answers (response_id, candidate_id, value)
+       SELECT ?1, key, value FROM json_each(?2)`,
+    ).bind(responseId, JSON.stringify(answers)),
+  );
+
+  try {
+    await env.DB.batch(statements);
+  } catch (err) {
+    // 同じ名前がほぼ同時に送信された場合は、一意制約で検出する
+    if (!existing && /UNIQUE constraint failed: responses/.test(String(err))) throw duplicateName();
+    throw err;
+  }
+  return json({ id: responseId, name, updated: Boolean(existing) }, existing ? 200 : 201);
+}
+
+// POST /api/events/:id/decide  { candidateId: "..." | null }  要 X-Admin-Token ヘッダー
+async function decideEvent(request, env, eventId) {
+  const event = await env.DB.prepare("SELECT admin_token_hash FROM events WHERE id = ?1")
+    .bind(eventId)
+    .first();
+  if (!event) throw eventNotFound();
+  if (!(await isValidAdminToken(request.headers.get("X-Admin-Token"), event.admin_token_hash))) {
+    throw new HttpError(403, "forbidden", "この操作には正しい管理用URLが必要です。");
+  }
+
+  const { candidateId } = await readJsonObject(request);
+  if (candidateId !== null) {
+    if (typeof candidateId !== "string" || !candidateId) {
+      throw badRequest("確定する候補日を指定してください（解除する場合は null）。");
+    }
+    const candidate = await env.DB.prepare(
+      "SELECT id FROM candidates WHERE id = ?1 AND event_id = ?2",
+    )
+      .bind(candidateId, eventId)
+      .first();
+    if (!candidate) throw badRequest("存在しない候補日が指定されています。");
+  }
+
+  await env.DB.prepare("UPDATE events SET decided_candidate_id = ?1 WHERE id = ?2")
+    .bind(candidateId, eventId)
+    .run();
+  return json({ decidedCandidateId: candidateId });
+}
+
+// ---------------------------------------------------------------------------
+// ページ配信
+// ---------------------------------------------------------------------------
+
+function handlePage(request, url) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    throw new HttpError(405, "method_not_allowed", "このメソッドは使用できません。", {
+      Allow: "GET, HEAD",
+    });
+  }
+  let response;
+  if (url.pathname === "/") {
+    response = htmlPage(HOME_BODY, HOME_JS);
+  } else if (/^\/e\/[a-z0-9]+$/.test(url.pathname)) {
+    response = htmlPage(EVENT_BODY, EVENT_JS);
+  } else {
+    response = htmlPage(NOT_FOUND_BODY, "", 404);
+  }
+  return request.method === "HEAD" ? new Response(null, response) : response;
+}
+
+// HTMLにはユーザー入力を一切埋め込まない（表示はすべてフロント側の textContent で行う）
+function htmlPage(body, script, status = 200) {
+  const nonce = randomString(24);
+  const html = `<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>イベント日程調整</title>
+<link rel="icon" href="data:,">
+<style nonce="${nonce}">${CSS}</style>
+</head>
+<body>
+<header class="site-header"><a href="/">📅 イベント日程調整</a></header>
+<main>${body}</main>
+<div id="toast" role="status" aria-live="polite"></div>
+${script ? `<script nonce="${nonce}">${COMMON_JS}${script}</script>` : ""}
+</body>
+</html>`;
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": [
+        "default-src 'none'",
+        `script-src 'nonce-${nonce}'`,
+        `style-src 'nonce-${nonce}'`,
+        "img-src data:",
+        "connect-src 'self'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+      ].join("; "),
+      // 管理トークンを含むURLが外部に漏れないようにする
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+      "X-Robots-Tag": "noindex, nofollow",
+    },
+  });
+}
+
+const CSS = `
+:root {
+  color-scheme: light;
+  --bg: #f4f6fa; --card: #fff; --text: #1f2937; --muted: #5b6575; --line: #d9dfe8;
+  --primary: #2456c7; --primary-dark: #1c45a1; --danger: #b42318;
+  --yes: #15803d; --maybe: #a15c00; --no: #b42318; --best: #fff3c4; --decided: #dcfce7;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; background: var(--bg); color: var(--text); line-height: 1.6;
+  font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", Meiryo, sans-serif;
+}
+.site-header { background: var(--primary); padding: 12px 16px; }
+.site-header a { color: #fff; font-weight: 700; text-decoration: none; }
+main { max-width: 760px; margin: 0 auto; padding: 16px 12px 80px; }
+h1 { font-size: 1.4rem; line-height: 1.4; margin: 8px 4px 16px; overflow-wrap: anywhere; }
+h2 { font-size: 1.1rem; margin: 0 0 12px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+.hint { color: var(--muted); font-size: .88rem; margin: 4px 0 12px; }
+.field-label { display: block; font-weight: 700; margin-bottom: 4px; }
+input[type=text], input[type=date], input[type=time] {
+  width: 100%; min-width: 0; min-height: 44px; padding: 8px 12px; font: inherit; font-size: 16px;
+  border: 1px solid #8f9bad; border-radius: 8px; background: #fff; color: inherit;
+}
+#event-name { margin-bottom: 20px; }
+button {
+  min-height: 44px; padding: 8px 16px; font: inherit; font-weight: 700; cursor: pointer;
+  border: 1px solid var(--primary); border-radius: 8px; background: #fff; color: var(--primary);
+}
+button:hover { background: #eef3ff; }
+button:disabled { opacity: .55; cursor: default; }
+button.primary { background: var(--primary); color: #fff; }
+button.primary:hover { background: var(--primary-dark); }
+button.danger { border-color: var(--danger); color: var(--danger); }
+button.danger:hover { background: #fef2f1; }
+button.wide { width: 100%; min-height: 50px; }
+:focus-visible { outline: 3px solid #8fb0ff; outline-offset: 2px; }
+.row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+.row > input { flex: 1; }
+.row > button { flex: none; }
+.picker { background: #f7f9fd; border: 1px dashed var(--line); border-radius: 8px; padding: 12px; margin: 12px 0; }
+.picker .row { flex-wrap: wrap; margin: 0; }
+.picker .row > input { flex: 1 1 130px; }
+.error { color: var(--danger); font-weight: 700; margin: 12px 0; overflow-wrap: anywhere; }
+.error:empty { display: none; }
+.notice { background: #fff7e6; border: 1px solid #f0c36d; border-radius: 8px; padding: 10px 12px; margin: 8px 0 12px; font-size: .92rem; }
+.banner { background: var(--decided); border: 2px solid var(--yes); border-radius: 12px; padding: 16px; margin-bottom: 16px; text-align: center; }
+.banner .label { color: var(--yes); font-weight: 700; }
+.banner .date { font-size: 1.6rem; font-weight: 800; line-height: 1.4; overflow-wrap: anywhere; }
+.answer { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 12px 0; min-width: 0; }
+.answer legend { float: left; width: 100%; font-weight: 700; padding: 0; margin-bottom: 8px; overflow-wrap: anywhere; }
+.choices { clear: both; display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.choice { position: relative; }
+.choice input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.choice span {
+  display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 48px;
+  border: 1px solid #8f9bad; border-radius: 8px; font-size: .85rem;
+}
+.choice b { font-size: 1.3rem; line-height: 1; }
+.choice input:focus-visible + span { outline: 3px solid #8fb0ff; outline-offset: 2px; }
+.choice.yes input:checked + span { background: var(--yes); border-color: var(--yes); color: #fff; }
+.choice.maybe input:checked + span { background: var(--maybe); border-color: var(--maybe); color: #fff; }
+.choice.no input:checked + span { background: var(--no); border-color: var(--no); color: #fff; }
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
+table { border-collapse: separate; border-spacing: 0; width: 100%; font-size: .92rem; }
+th, td { padding: 8px 10px; text-align: center; border-bottom: 1px solid var(--line); background: #fff; }
+tbody tr:last-child > * { border-bottom: 0; }
+thead th { background: #eef2f8; vertical-align: bottom; white-space: nowrap; }
+thead th.person { min-width: 64px; max-width: 120px; white-space: normal; overflow-wrap: anywhere; font-weight: 600; }
+th.date { position: sticky; left: 0; z-index: 1; text-align: left; min-width: 120px; max-width: 170px; overflow-wrap: anywhere; border-right: 1px solid var(--line); }
+tr.best > * { background: var(--best); }
+tr.decided > * { background: var(--decided); }
+td.total { font-weight: 800; white-space: nowrap; }
+.v-yes { color: var(--yes); font-weight: 800; }
+.v-maybe { color: var(--maybe); font-weight: 800; }
+.v-no { color: var(--no); font-weight: 800; }
+.badge { display: inline-block; font-size: .72rem; font-weight: 700; border-radius: 999px; padding: 1px 8px; margin: 2px 4px 0 0; color: #fff; background: #8a5a00; }
+.badge.fixed { background: var(--yes); }
+.section-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 12px; }
+.section-head h2 { margin: 0; }
+.decide-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding: 10px 0; }
+.decide-row .info { min-width: 0; overflow-wrap: anywhere; }
+.decide-row button { flex: none; }
+.admin { border: 2px solid var(--primary); }
+#toast {
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: calc(100% - 32px);
+  background: #1f2937; color: #fff; padding: 10px 18px; border-radius: 8px; opacity: 0; pointer-events: none; transition: opacity .2s;
+}
+#toast.show { opacity: 1; }
+`;
+
+const HOME_BODY = `
+<div id="create-view">
+  <h1>イベントの開会日を、みんなで決めよう</h1>
+  <form id="create-form" class="card" novalidate>
+    <label class="field-label" for="event-name">イベント名</label>
+    <input type="text" id="event-name" maxlength="${LIMITS.eventName}" placeholder="例：忘年会" autocomplete="off">
+    <span class="field-label" id="candidates-title">候補日</span>
+    <p class="hint">「12/20(日) 19:00〜」のように自由に入力できます（最大${LIMITS.candidates}個）。</p>
+    <div id="candidate-list" role="group" aria-labelledby="candidates-title"></div>
+    <button type="button" id="add-candidate">＋ 候補日を追加</button>
+    <div class="picker">
+      <p class="hint">カレンダーから選んで追加することもできます（時刻は省略可）。</p>
+      <div class="row">
+        <input type="date" id="pick-date" aria-label="日付">
+        <input type="time" id="pick-time" aria-label="開始時刻">
+        <button type="button" id="pick-add">日時を追加</button>
+      </div>
+    </div>
+    <p class="error" id="create-error" role="alert"></p>
+    <button type="submit" class="primary wide" id="create-submit">イベントを作成して保存</button>
+  </form>
+</div>
+<div id="done-view" hidden>
+  <h1 tabindex="-1" id="done-title">イベントを作成しました</h1>
+  <section class="card">
+    <h2>参加者用URL</h2>
+    <p class="hint">このURLを参加者に送ってください。開くだけで回答できます。</p>
+    <div id="participant-url"></div>
+  </section>
+  <section class="card admin">
+    <h2>🔑 管理用URL（開催者だけが保管）</h2>
+    <p class="notice">開会日の確定・変更・解除に使います。<strong>参加者には共有しないでください。</strong>このURLは再表示できません。この画面を閉じる前に必ず控えてください。</p>
+    <div id="admin-url"></div>
+  </section>
+</div>
+<noscript><p class="card">このアプリを使うにはJavaScriptを有効にしてください。</p></noscript>`;
+
+const EVENT_BODY = `
+<p id="loading">読み込み中…</p>
+<div id="load-error" class="card" hidden>
+  <p class="error" id="load-error-text" role="alert"></p>
+  <button type="button" id="retry">再読み込み</button>
+</div>
+<div id="event-view" hidden>
+  <h1 id="event-title"></h1>
+  <p id="admin-warning" class="notice" hidden>管理用URLのトークンが正しくないため、参加者として表示しています。開会日を確定するには、作成時に発行された管理用URLを開いてください。</p>
+  <div id="decided"></div>
+  <div id="admin-panel"></div>
+  <form id="answer-form" class="card" novalidate>
+    <h2>出欠を回答する</h2>
+    <label class="field-label" for="person-name">お名前</label>
+    <input type="text" id="person-name" maxlength="${LIMITS.personName}" placeholder="例：山田" autocomplete="name">
+    <p class="hint">○：参加できる　△：調整すれば可　×：参加できない</p>
+    <div id="answer-list"></div>
+    <p class="error" id="answer-error" role="alert"></p>
+    <button type="submit" class="primary wide" id="answer-submit">回答を送信</button>
+  </form>
+  <section class="card">
+    <div class="section-head">
+      <h2>集計結果</h2>
+      <button type="button" id="refresh">最新に更新</button>
+    </div>
+    <div id="results"></div>
+  </section>
+</div>
+<noscript><p class="card">このアプリを使うにはJavaScriptを有効にしてください。</p></noscript>`;
+
+const NOT_FOUND_BODY = `
+<h1>ページが見つかりません</h1>
+<div class="card"><p>URLをご確認ください。</p><a href="/">トップページへ</a></div>`;
+
+// 以下はブラウザで動くスクリプト。String.raw 内のため、バッククォートと「ドル記号＋波かっこ」は使わないこと。
+const COMMON_JS = String.raw`
+"use strict";
+const $ = (id) => document.getElementById(id);
+
+// 要素を作る。文字列はテキストノードになるため、HTMLとして解釈されることはない。
+function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(props || {})) {
+    if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
+    else if (value === true) el.setAttribute(key, "");
+    else if (value !== false && value != null) el.setAttribute(key, value);
+  }
+  el.append(...children.filter((c) => c != null && c !== false));
+  return el;
+}
+
+async function api(path, options) {
+  let res;
+  try {
+    res = await fetch(path, options);
+  } catch {
+    throw new Error("通信に失敗しました。接続を確認して、もう一度お試しください。");
+  }
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data) {
+    const err = new Error((data && data.error) || "エラーが発生しました。時間をおいて再度お試しください。");
+    err.code = data && data.code;
+    throw err;
+  }
+  return data;
+}
+
+function postJson(path, body, headers) {
+  return api(path, {
+    method: "POST",
+    headers: Object.assign({ "Content-Type": "application/json" }, headers),
+    body: JSON.stringify(body),
+  });
+}
+
+let toastTimer;
+function toast(message) {
+  $("toast").textContent = message;
+  $("toast").classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("toast").classList.remove("show"), 2800);
+}
+
+function urlBox(url, label) {
+  const input = h("input", { type: "text", readonly: true, value: url, "aria-label": label });
+  input.addEventListener("focus", () => input.select());
+  const button = h("button", { type: "button", onclick: async () => {
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(url);
+      ok = true;
+    } catch {
+      input.focus();
+      input.select();
+      try { ok = document.execCommand("copy"); } catch {}
+    }
+    toast(ok ? label + "をコピーしました" : "コピーできませんでした。URLを選択してコピーしてください。");
+  } }, "コピー");
+  return h("div", { class: "row" }, input, button);
+}
+`;
+
+const HOME_JS = `
+const MAX_CANDIDATES = ${LIMITS.candidates};
+const MAX_LABEL = ${LIMITS.label};
+` + String.raw`
+const list = $("candidate-list");
+const candidateInputs = () => Array.from(list.querySelectorAll("input"));
+
+function updateRows() {
+  const inputs = candidateInputs();
+  inputs.forEach((input, i) => {
+    input.setAttribute("aria-label", "候補日" + (i + 1));
+    input.nextElementSibling.setAttribute("aria-label", "候補日" + (i + 1) + "を削除");
+    input.nextElementSibling.disabled = inputs.length === 1;
+  });
+  $("add-candidate").disabled = inputs.length >= MAX_CANDIDATES;
+}
+
+function addRow(value) {
+  if (candidateInputs().length >= MAX_CANDIDATES) {
+    toast("候補日は" + MAX_CANDIDATES + "個までです");
+    return null;
+  }
+  const input = h("input", { type: "text", maxlength: MAX_LABEL, placeholder: "例：12/20(日) 19:00〜", autocomplete: "off" });
+  input.value = value || "";
+  const row = h("div", { class: "row" }, input,
+    h("button", { type: "button", class: "danger", onclick: () => { row.remove(); updateRows(); } }, "削除"));
+  list.append(row);
+  updateRows();
+  return input;
+}
+
+$("add-candidate").addEventListener("click", () => {
+  const input = addRow();
+  if (input) input.focus();
+});
+
+$("pick-add").addEventListener("click", () => {
+  const date = $("pick-date").value;
+  if (!date) {
+    toast("日付を選んでください");
+    return;
+  }
+  const [y, m, d] = date.split("-").map(Number);
+  const weekday = "日月火水木金土"[new Date(y, m - 1, d).getDay()];
+  const time = $("pick-time").value;
+  const label = m + "/" + d + "(" + weekday + ")" + (time ? " " + time + "〜" : "");
+  if (candidateInputs().some((input) => input.value.trim() === label)) {
+    toast("同じ候補日がすでにあります");
+    return;
+  }
+  const empty = candidateInputs().find((input) => !input.value.trim());
+  if (empty) empty.value = label;
+  else if (!addRow(label)) return;
+  toast(label + " を追加しました");
+});
+
+$("create-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const error = $("create-error");
+  const submit = $("create-submit");
+  error.textContent = "";
+  const name = $("event-name").value.trim();
+  const candidates = candidateInputs().map((input) => input.value.trim()).filter(Boolean);
+  if (!name) {
+    error.textContent = "イベント名を入力してください。";
+    $("event-name").focus();
+    return;
+  }
+  if (!candidates.length) {
+    error.textContent = "候補日を1つ以上入力してください。";
+    candidateInputs()[0].focus();
+    return;
+  }
+  submit.disabled = true;
+  try {
+    const result = await postJson("/api/events", { name, candidates });
+    $("participant-url").replaceChildren(
+      urlBox(result.participantUrl, "参加者用URL"),
+      h("a", { href: result.participantUrl, target: "_blank", rel: "noopener" }, "参加者用ページを開く"));
+    $("admin-url").replaceChildren(
+      urlBox(result.adminUrl, "管理用URL"),
+      h("a", { href: result.adminUrl, target: "_blank", rel: "noopener" }, "管理用ページを開く"));
+    $("create-view").hidden = true;
+    $("done-view").hidden = false;
+    window.scrollTo(0, 0);
+    $("done-title").focus();
+  } catch (err) {
+    error.textContent = err.message;
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+for (let i = 0; i < 3; i++) addRow();
+`;
+
+const EVENT_JS = String.raw`
+const CHOICES = [
+  { value: "○", cls: "yes", text: "参加" },
+  { value: "△", cls: "maybe", text: "調整" },
+  { value: "×", cls: "no", text: "不可" },
+];
+const eventId = location.pathname.split("/")[2];
+const adminToken = new URLSearchParams(location.search).get("admin");
+const apiBase = "/api/events/" + eventId;
+// ヘッダーに使えない文字が混ざった不正なトークンは送らない
+const adminHeaders = adminToken && /^[a-z0-9]+$/.test(adminToken) ? { "X-Admin-Token": adminToken } : {};
+let current = null;
+
+async function load() {
+  const data = await api(apiBase, { headers: adminHeaders });
+  const isFirst = !current;
+  current = data;
+  document.title = data.name + " | イベント日程調整";
+  $("event-title").textContent = data.name;
+  $("admin-warning").hidden = adminToken === null || data.isAdmin;
+  renderDecided();
+  renderAdmin();
+  renderResults();
+  if (isFirst) renderAnswerForm(); // 更新時に入力中の回答を消さない
+}
+
+async function firstLoad() {
+  $("loading").hidden = false;
+  $("load-error").hidden = true;
+  try {
+    await load();
+    $("event-view").hidden = false;
+  } catch (err) {
+    $("load-error-text").textContent = err.message;
+    $("load-error").hidden = false;
+  } finally {
+    $("loading").hidden = true;
+  }
+}
+
+function renderDecided() {
+  const decided = current.candidates.find((c) => c.id === current.decidedCandidateId);
+  $("decided").replaceChildren(...(decided ? [
+    h("div", { class: "banner" },
+      h("div", { class: "label" }, "🎉 開会日が確定しました"),
+      h("div", { class: "date" }, decided.label)),
+  ] : []));
+}
+
+function renderAdmin() {
+  if (!current.isAdmin) {
+    $("admin-panel").replaceChildren();
+    return;
+  }
+  const rows = current.candidates.map((c) => {
+    const isDecided = c.id === current.decidedCandidateId;
+    const label = isDecided ? "確定を解除" : current.decidedCandidateId ? "この日に変更" : "この日に確定";
+    return h("div", { class: "decide-row" },
+      h("div", { class: "info" },
+        h("strong", null, c.label), h("br"),
+        "○ " + c.yes + "人 ",
+        c.isBest && h("span", { class: "badge" }, "★最多"),
+        isDecided && h("span", { class: "badge fixed" }, "確定")),
+      h("button", {
+        type: "button",
+        class: isDecided ? "danger" : "",
+        "aria-label": c.label + "：" + label,
+        onclick: () => decide(isDecided ? null : c),
+      }, label));
+  });
+  $("admin-panel").replaceChildren(h("section", { class: "card admin" },
+    h("h2", null, "🔑 開催者メニュー"),
+    h("p", { class: "notice" }, "このページのURLは管理用です。参加者には共有しないでください。"),
+    h("span", { class: "field-label" }, "参加者用URL（こちらを共有）"),
+    urlBox(location.origin + "/e/" + eventId, "参加者用URL"),
+    h("span", { class: "field-label" }, "開会日の確定"),
+    ...rows));
+}
+
+async function decide(candidate) {
+  const message = candidate
+    ? "開会日を「" + candidate.label + "」に確定しますか？"
+    : "開会日の確定を解除しますか？";
+  if (!confirm(message)) return;
+  const buttons = $("admin-panel").querySelectorAll(".decide-row button");
+  buttons.forEach((b) => { b.disabled = true; });
+  try {
+    await postJson(apiBase + "/decide", { candidateId: candidate ? candidate.id : null }, adminHeaders);
+    toast(candidate ? "開会日を確定しました" : "確定を解除しました");
+    await load();
+  } catch (err) {
+    toast(err.message);
+    buttons.forEach((b) => { b.disabled = false; });
+  }
+}
+
+function renderAnswerForm() {
+  $("answer-list").replaceChildren(...current.candidates.map((c) =>
+    h("fieldset", { class: "answer" },
+      h("legend", null, c.label),
+      h("div", { class: "choices" }, ...CHOICES.map((choice) =>
+        h("label", { class: "choice " + choice.cls },
+          h("input", { type: "radio", name: "answer-" + c.id, value: choice.value }),
+          h("span", null, h("b", null, choice.value), choice.text)))))));
+}
+
+function renderResults() {
+  const { candidates, responses, decidedCandidateId } = current;
+  if (!responses.length) {
+    $("results").replaceChildren(h("p", { class: "hint" }, "まだ回答がありません。"));
+    return;
+  }
+  const classOf = Object.fromEntries(CHOICES.map((c) => [c.value, "v-" + c.cls]));
+  const head = h("tr", null,
+    h("th", { class: "date", scope: "col" }, "候補日"),
+    h("th", { scope: "col" }, "○の数"),
+    ...responses.map((r) => h("th", { class: "person", scope: "col" }, r.name)));
+  const rows = candidates.map((c) => {
+    const isDecided = c.id === decidedCandidateId;
+    return h("tr", { class: isDecided ? "decided" : c.isBest ? "best" : "" },
+      h("th", { class: "date", scope: "row" }, c.label,
+        (c.isBest || isDecided) && h("br"),
+        c.isBest && h("span", { class: "badge" }, "★最多"),
+        isDecided && h("span", { class: "badge fixed" }, "確定")),
+      h("td", { class: "total" }, c.yes + "人"),
+      ...responses.map((r) => {
+        const value = r.answers[c.id];
+        return h("td", { class: classOf[value] || "" }, value || "－");
+      }));
+  });
+  $("results").replaceChildren(
+    h("p", { class: "hint" }, "回答者 " + responses.length + "人。○が最も多い日に「★最多」を表示しています。"),
+    h("div", { class: "table-wrap", tabindex: "0", role: "region", "aria-label": "集計表" },
+      h("table", null, h("thead", null, head), h("tbody", null, ...rows))));
+}
+
+$("answer-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  const error = $("answer-error");
+  const submit = $("answer-submit");
+  error.textContent = "";
+  const name = $("person-name").value.trim();
+  if (!name) {
+    error.textContent = "お名前を入力してください。";
+    $("person-name").focus();
+    return;
+  }
+  const answers = {};
+  for (const c of current.candidates) {
+    const checked = form.querySelector('input[name="answer-' + c.id + '"]:checked');
+    if (!checked) {
+      error.textContent = "「" + c.label + "」の回答を選んでください。";
+      form.querySelector('input[name="answer-' + c.id + '"]').focus();
+      return;
+    }
+    answers[c.id] = checked.value;
+  }
+  submit.disabled = true;
+  try {
+    try {
+      await postJson(apiBase + "/responses", { name, answers });
+    } catch (err) {
+      if (err.code !== "duplicate_name") throw err;
+      if (!confirm(err.message + "\nご本人の回答を修正する場合は「OK」で上書きします。別の方の場合は「キャンセル」を押し、区別できる名前に変えてください。")) {
+        error.textContent = "まだ送信していません。区別できる名前に変えて送信してください。";
+        return;
+      }
+      await postJson(apiBase + "/responses", { name, answers, overwrite: true });
+    }
+    form.reset();
+    toast("回答を送信しました");
+  } catch (err) {
+    error.textContent = err.message;
+    return;
+  } finally {
+    submit.disabled = false;
+  }
+  await refresh();
+  $("results").scrollIntoView({ behavior: "smooth", block: "center" });
+});
+
+async function refresh() {
+  $("refresh").disabled = true;
+  try {
+    await load();
+    return true;
+  } catch (err) {
+    toast(err.message);
+    return false;
+  } finally {
+    $("refresh").disabled = false;
+  }
+}
+
+$("refresh").addEventListener("click", async () => {
+  if (await refresh()) toast("最新の状態に更新しました");
+});
+$("retry").addEventListener("click", firstLoad);
+firstLoad();
+`;

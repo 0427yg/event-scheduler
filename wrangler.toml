@@ -1,0 +1,8 @@
+name = "event-scheduler"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "event-scheduler-db"
+database_id = "36a07a5a-4ee6-46e5-97fa-d1ee1bf94f27"

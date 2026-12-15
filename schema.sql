@@ -1,0 +1,35 @@
+-- イベント開会日程調整アプリ D1 スキーマ（何度実行しても安全）
+
+CREATE TABLE IF NOT EXISTS events (
+  id                   TEXT PRIMARY KEY,
+  name                 TEXT NOT NULL,
+  admin_token_hash     TEXT NOT NULL,  -- 管理トークンの SHA-256（16進）。平文は保存しない
+  decided_candidate_id TEXT,           -- 確定した候補日。未確定なら NULL
+  created_at           TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS candidates (
+  id         TEXT PRIMARY KEY,
+  event_id   TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  label      TEXT NOT NULL,
+  sort_order INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS responses (
+  id         TEXT PRIMARY KEY,
+  event_id   TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS answers (
+  response_id  TEXT NOT NULL REFERENCES responses(id) ON DELETE CASCADE,
+  candidate_id TEXT NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
+  value        TEXT NOT NULL CHECK (value IN ('○', '△', '×')),
+  PRIMARY KEY (response_id, candidate_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_candidates_event ON candidates(event_id, sort_order);
+
+-- 同じイベント内で同じ名前の回答は1件だけ（二重集計の防止）
+CREATE UNIQUE INDEX IF NOT EXISTS idx_responses_event_name ON responses(event_id, name);

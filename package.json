@@ -1,0 +1,19 @@
+{
+  "name": "event-scheduler-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "イベント開会日程調整Webアプリ（Cloudflare Workers + D1）",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "check": "node --check src/index.js",
+    "db:create": "wrangler d1 create event-scheduler-db",
+    "db:schema:local": "wrangler d1 execute event-scheduler-db --local --file=./schema.sql",
+    "db:schema:remote": "wrangler d1 execute event-scheduler-db --remote --file=./schema.sql"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
