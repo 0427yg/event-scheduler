@@ -795,7 +795,8 @@ $("create-form").addEventListener("submit", async (e) => {
 
 `;
 
-const EVENT_JS = `const MAX_COMMENT = ${LIMITS.comment};\n` + String.raw`
+const EVENT_JS = `const MAX_COMMENT = ${LIMITS.comment};
+` + String.raw`
 const CHOICES = [
   { value: "○", cls: "yes", text: "参加" },
   { value: "△", cls: "maybe", text: "調整" },
@@ -893,22 +894,26 @@ async function decide(candidate) {
 }
 
 function renderAnswerForm() {
-  $("answer-list").replaceChildren(...current.candidates.map((c) =>
-    h("fieldset", { class: "answer" },
+  const fields = current.candidates.map((c) => {
+    const choices = CHOICES.map((choice) =>
+      h("label", { class: "choice " + choice.cls },
+        h("input", { type: "radio", name: "answer-" + c.id, value: choice.value }),
+        h("span", null, h("b", null, choice.value), choice.text)));
+    const comment = h("div", { class: "answer-comment" },
+      h("input", {
+        type: "text",
+        name: "comment-" + c.id,
+        maxlength: MAX_COMMENT,
+        placeholder: "コメント（任意）例：19時以降なら可",
+        "aria-label": c.label + "へのコメント",
+        autocomplete: "off",
+      }));
+    return h("fieldset", { class: "answer" },
       h("legend", null, c.label),
-      h("div", { class: "choices" }, ...CHOICES.map((choice) =>
-        h("label", { class: "choice " + choice.cls },
-          h("input", { type: "radio", name: "answer-" + c.id, value: choice.value }),
-          h("span", null, h("b", null, choice.value), choice.text))))),
-      h("div", { class: "answer-comment" },
-        h("input", {
-          type: "text",
-          name: "comment-" + c.id,
-          maxlength: MAX_COMMENT,
-          placeholder: "コメント（任意）例：19時以降なら可",
-          "aria-label": c.label + "へのコメント",
-          autocomplete: "off",
-        })))));
+      h("div", { class: "choices" }, ...choices),
+      comment);
+  });
+  $("answer-list").replaceChildren(...fields);
 }
 
 function renderResults() {
