@@ -5,6 +5,7 @@ const LIMITS = {
   eventName: 100, // 文字
   label: 60, // 文字
   personName: 40, // 文字
+  comment: 200, // 文字
   candidates: 30, // 1イベントの候補日数
   responses: 200, // 1イベントの回答者数
   bodyBytes: 32 * 1024,
@@ -119,6 +120,23 @@ function cleanText(value, fieldName, maxLength) {
   return text;
 }
 
+// コメントは任意入力。改行は残し、空欄は空文字として保存する
+function cleanComment(value) {
+  if (value !== undefined && value !== null && typeof value !== "string") {
+    throw badRequest("コメントは文字列で指定してください。");
+  }
+  const text = (value ?? "")
+    .normalize("NFC")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[^\S\n]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  if ([...text].length > LIMITS.comment) {
+    throw badRequest(`コメントは${LIMITS.comment}文字以内で入力してください。`);
+  }
+  return text;
+}
+
 // ---------------------------------------------------------------------------
 // API
 // ---------------------------------------------------------------------------
@@ -199,7 +217,7 @@ async function getEvent(request, env, eventId) {
       "SELECT id, label FROM candidates WHERE event_id = ?1 ORDER BY sort_order",
     ).bind(eventId),
     env.DB.prepare(
-      "SELECT id, name FROM responses WHERE event_id = ?1 ORDER BY created_at, id",
+      "SELECT id, name, comment FROM responses WHERE event_id = ?1 ORDER BY created_at, id",
     ).bind(eventId),
     env.DB.prepare(
       `SELECT a.response_id, a.candidate_id, a.value
@@ -241,12 +259,14 @@ async function getEvent(request, env, eventId) {
     responses: responseResult.results.map((r) => ({
       id: r.id,
       name: r.name,
+      comment: r.comment ?? "",
       answers: answersByResponse.get(r.id),
     })),
   });
 }
 
-// POST /api/events/:id/responses  { name, answers: { 候補日ID: "○"|"△"|"×" }, overwrite?: true }
+// POST /api/events/:id/responses  { name, answers: { 候補日ID: "○"|"△"|"×" }, comment?: "...", overwrite?: true }
+// 同じ名前で overwrite: true を送ると、既存の回答とコメントを上書きする（名前クリックでの編集用）。
 async function createResponse(request, env, eventId) {
   const body = await readJsonObject(request);
 
@@ -257,6 +277,7 @@ async function createResponse(request, env, eventId) {
   if (!eventResult.results[0]) throw eventNotFound();
 
   const name = cleanText(body.name, "お名前", LIMITS.personName);
+  const comment = cleanComment(body.comment);
   const { answers } = body;
   if (answers === null || typeof answers !== "object" || Array.isArray(answers)) {
     throw badRequest("候補日ごとの回答を指定してください。");
@@ -283,7 +304,10 @@ async function createResponse(request, env, eventId) {
   const responseId = existing ? existing.id : randomString(ROW_ID_LENGTH);
   const statements = [];
   if (existing) {
-    statements.push(env.DB.prepare("DELETE FROM answers WHERE response_id = ?1").bind(responseId));
+    statements.push(
+      env.DB.prepare("UPDATE responses SET comment = ?1 WHERE id = ?2").bind(comment, responseId),
+      env.DB.prepare("DELETE FROM answers WHERE response_id = ?1").bind(responseId),
+    );
   } else {
     const { count } = await env.DB.prepare(
       "SELECT COUNT(*) AS count FROM responses WHERE event_id = ?1",
@@ -299,8 +323,8 @@ async function createResponse(request, env, eventId) {
     }
     statements.push(
       env.DB.prepare(
-        "INSERT INTO responses (id, event_id, name, created_at) VALUES (?1, ?2, ?3, ?4)",
-      ).bind(responseId, eventId, name, new Date().toISOString()),
+        "INSERT INTO responses (id, event_id, name, comment, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+      ).bind(responseId, eventId, name, comment, new Date().toISOString()),
     );
   }
   statements.push(
@@ -433,10 +457,15 @@ h2 { font-size: 1.1rem; margin: 0 0 12px; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
 .hint { color: var(--muted); font-size: .88rem; margin: 4px 0 12px; }
 .field-label { display: block; font-weight: 700; margin-bottom: 4px; }
-input[type=text], input[type=date], input[type=time] {
+input[type=text], input[type=date], input[type=time], textarea {
   width: 100%; min-width: 0; min-height: 44px; padding: 8px 12px; font: inherit; font-size: 16px;
   border: 1px solid #8f9bad; border-radius: 8px; background: #fff; color: inherit;
 }
+textarea { min-height: 72px; resize: vertical; }
+input[readonly] { background: #eef2f8; }
+.comment-field { margin: 16px 0; }
+.edit-actions { display: flex; gap: 8px; margin-top: 8px; }
+.edit-actions > button { flex: 1; }
 #event-name { margin-bottom: 20px; }
 button {
   min-height: 44px; padding: 8px 16px; font: inherit; font-weight: 700; cursor: pointer;
@@ -482,6 +511,12 @@ th, td { padding: 8px 10px; text-align: center; border-bottom: 1px solid var(--l
 tbody tr:last-child > * { border-bottom: 0; }
 thead th { background: #eef2f8; vertical-align: bottom; white-space: nowrap; }
 thead th.person { min-width: 64px; max-width: 120px; white-space: normal; overflow-wrap: anywhere; font-weight: 600; }
+button.person-name {
+  min-height: 0; padding: 2px 4px; border: 0; border-radius: 4px; background: none;
+  color: var(--primary); font-weight: 700; text-decoration: underline; overflow-wrap: anywhere;
+}
+button.person-name:hover { background: #eef3ff; }
+td.comment { text-align: left; vertical-align: top; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 100px; max-width: 200px; font-size: .85rem; }
 th.date { position: sticky; left: 0; z-index: 1; text-align: left; min-width: 120px; max-width: 170px; overflow-wrap: anywhere; border-right: 1px solid var(--line); }
 tr.best > * { background: var(--best); }
 tr.decided > * { background: var(--decided); }
@@ -553,13 +588,21 @@ const EVENT_BODY = `
   <div id="decided"></div>
   <div id="admin-panel"></div>
   <form id="answer-form" class="card" novalidate>
-    <h2>出欠を回答する</h2>
+    <h2 id="answer-title">出欠を回答する</h2>
     <label class="field-label" for="person-name">お名前</label>
     <input type="text" id="person-name" maxlength="${LIMITS.personName}" placeholder="例：山田" autocomplete="name">
+    <p class="hint" id="edit-hint" hidden>登録済みの内容を編集中です。名前は変更できません。</p>
     <p class="hint">○：参加できる　△：調整すれば可　×：参加できない</p>
     <div id="answer-list"></div>
+    <div class="comment-field">
+      <label class="field-label" for="person-comment">コメント（任意）</label>
+      <textarea id="person-comment" maxlength="${LIMITS.comment}" placeholder="例：19時以降なら参加できます"></textarea>
+    </div>
     <p class="error" id="answer-error" role="alert"></p>
     <button type="submit" class="primary wide" id="answer-submit">回答を送信</button>
+    <div class="edit-actions" id="edit-actions" hidden>
+      <button type="button" id="edit-cancel">編集をやめる</button>
+    </div>
   </form>
   <section class="card">
     <div class="section-head">
@@ -751,6 +794,7 @@ const apiBase = "/api/events/" + eventId;
 // ヘッダーに使えない文字が混ざった不正なトークンは送らない
 const adminHeaders = adminToken && /^[a-z0-9]+$/.test(adminToken) ? { "X-Admin-Token": adminToken } : {};
 let current = null;
+let editingName = null; // 集計表の名前をクリックして編集中の回答者名
 
 async function load() {
   const data = await api(apiBase, { headers: adminHeaders });
@@ -855,7 +899,14 @@ function renderResults() {
   const head = h("tr", null,
     h("th", { class: "date", scope: "col" }, "候補日"),
     h("th", { scope: "col" }, "○の数"),
-    ...responses.map((r) => h("th", { class: "person", scope: "col" }, r.name)));
+    ...responses.map((r) => h("th", { class: "person", scope: "col" },
+      h("button", {
+        type: "button",
+        class: "person-name",
+        title: "クリックして回答を編集",
+        "aria-label": r.name + "さんの回答を編集",
+        onclick: () => startEdit(r),
+      }, r.name))));
   const rows = candidates.map((c) => {
     const isDecided = c.id === decidedCandidateId;
     return h("tr", { class: isDecided ? "decided" : c.isBest ? "best" : "" },
@@ -869,10 +920,43 @@ function renderResults() {
         return h("td", { class: classOf[value] || "" }, value || "－");
       }));
   });
+  const commentRow = h("tr", null,
+    h("th", { class: "date", scope: "row" }, "コメント"),
+    h("td", null, ""),
+    ...responses.map((r) => h("td", { class: "comment" }, r.comment || "－")));
   $("results").replaceChildren(
-    h("p", { class: "hint" }, "回答者 " + responses.length + "人。○が最も多い日に「★最多」を表示しています。"),
+    h("p", { class: "hint" }, "回答者 " + responses.length + "人。○が最も多い日に「★最多」を表示しています。自分の名前をクリックすると、回答とコメントを編集できます。"),
     h("div", { class: "table-wrap", tabindex: "0", role: "region", "aria-label": "集計表" },
-      h("table", null, h("thead", null, head), h("tbody", null, ...rows))));
+      h("table", null, h("thead", null, head), h("tbody", null, ...rows, commentRow))));
+}
+
+// 集計表の名前クリックで、その人の回答をフォームに読み込んで編集できるようにする（パスワードなし）
+function startEdit(response) {
+  editingName = response.name;
+  const nameInput = $("person-name");
+  nameInput.value = response.name;
+  nameInput.readOnly = true;
+  for (const c of current.candidates) {
+    const radios = document.querySelectorAll('input[name="answer-' + c.id + '"]');
+    radios.forEach((radio) => { radio.checked = radio.value === response.answers[c.id]; });
+  }
+  $("person-comment").value = response.comment || "";
+  $("answer-title").textContent = response.name + "さんの回答を編集";
+  $("answer-submit").textContent = "回答を更新";
+  $("edit-hint").hidden = false;
+  $("edit-actions").hidden = false;
+  $("answer-error").textContent = "";
+  $("answer-form").scrollIntoView({ behavior: "smooth", block: "start" });
+  toast(response.name + "さんの回答を編集中です");
+}
+
+function endEdit() {
+  editingName = null;
+  $("person-name").readOnly = false;
+  $("answer-title").textContent = "出欠を回答する";
+  $("answer-submit").textContent = "回答を送信";
+  $("edit-hint").hidden = true;
+  $("edit-actions").hidden = true;
 }
 
 $("answer-form").addEventListener("submit", async (e) => {
@@ -897,20 +981,23 @@ $("answer-form").addEventListener("submit", async (e) => {
     }
     answers[c.id] = checked.value;
   }
+  const comment = $("person-comment").value.trim();
+  const isEditing = editingName === name;
   submit.disabled = true;
   try {
     try {
-      await postJson(apiBase + "/responses", { name, answers });
+      await postJson(apiBase + "/responses", { name, answers, comment, overwrite: isEditing });
     } catch (err) {
       if (err.code !== "duplicate_name") throw err;
       if (!confirm(err.message + "\nご本人の回答を修正する場合は「OK」で上書きします。別の方の場合は「キャンセル」を押し、区別できる名前に変えてください。")) {
         error.textContent = "まだ送信していません。区別できる名前に変えて送信してください。";
         return;
       }
-      await postJson(apiBase + "/responses", { name, answers, overwrite: true });
+      await postJson(apiBase + "/responses", { name, answers, comment, overwrite: true });
     }
     form.reset();
-    toast("回答を送信しました");
+    endEdit();
+    toast(isEditing ? "回答を更新しました" : "回答を送信しました");
   } catch (err) {
     error.textContent = err.message;
     return;
@@ -934,6 +1021,12 @@ async function refresh() {
   }
 }
 
+$("edit-cancel").addEventListener("click", () => {
+  $("answer-form").reset();
+  endEdit();
+  $("answer-error").textContent = "";
+  toast("編集をやめました");
+});
 $("refresh").addEventListener("click", async () => {
   if (await refresh()) toast("最新の状態に更新しました");
 });

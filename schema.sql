@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS responses (
   id         TEXT PRIMARY KEY,
   event_id   TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
   name       TEXT NOT NULL,
+  comment    TEXT NOT NULL DEFAULT '',  -- 任意のコメント。既存DBへは ALTER TABLE responses ADD COLUMN comment TEXT NOT NULL DEFAULT '' で追加
   created_at TEXT NOT NULL
 );
 
