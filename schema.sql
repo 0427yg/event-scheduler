@@ -19,7 +19,6 @@ CREATE TABLE IF NOT EXISTS responses (
   id         TEXT PRIMARY KEY,
   event_id   TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
   name       TEXT NOT NULL,
-  comment    TEXT NOT NULL DEFAULT '',  -- 任意のコメント。既存DBへは ALTER TABLE responses ADD COLUMN comment TEXT NOT NULL DEFAULT '' で追加
   created_at TEXT NOT NULL
 );
 
@@ -27,6 +26,7 @@ CREATE TABLE IF NOT EXISTS answers (
   response_id  TEXT NOT NULL REFERENCES responses(id) ON DELETE CASCADE,
   candidate_id TEXT NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
   value        TEXT NOT NULL CHECK (value IN ('○', '△', '×')),
+  comment      TEXT NOT NULL DEFAULT '',  -- 候補日ごとの任意コメント。既存DBへは ALTER TABLE answers ADD COLUMN comment TEXT NOT NULL DEFAULT '' で追加
   PRIMARY KEY (response_id, candidate_id)
 );
 

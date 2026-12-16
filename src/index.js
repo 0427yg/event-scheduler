@@ -5,7 +5,7 @@ const LIMITS = {
   eventName: 100, // 文字
   label: 60, // 文字
   personName: 40, // 文字
-  comment: 200, // 文字
+  comment: 100, // 候補日ごとのコメントの文字数
   candidates: 30, // 1イベントの候補日数
   responses: 200, // 1イベントの回答者数
   bodyBytes: 32 * 1024,
@@ -181,6 +181,11 @@ async function createEvent(request, env, url) {
     throw badRequest(`候補日は${LIMITS.candidates}個以内にしてください。`);
   }
   const labels = body.candidates.map((label) => cleanText(label, "候補日", LIMITS.label));
+  // 候補日はカレンダー選択のみ。「12/20(日)」または「12/20(日) 19:00〜」（時刻は時間単位）
+  const labelPattern = /^(1[0-2]|[1-9])\/(3[01]|[12][0-9]|[1-9])\([日月火水木金土]\)( (2[0-3]|1[0-9]|[0-9]):00〜)?$/;
+  if (labels.some((label) => !labelPattern.test(label))) {
+    throw badRequest("候補日はカレンダーから選んだ日付（時刻は時間単位）で指定してください。");
+  }
   if (new Set(labels).size !== labels.length) {
     throw badRequest("同じ候補日が重複しています。");
   }
@@ -217,10 +222,10 @@ async function getEvent(request, env, eventId) {
       "SELECT id, label FROM candidates WHERE event_id = ?1 ORDER BY sort_order",
     ).bind(eventId),
     env.DB.prepare(
-      "SELECT id, name, comment FROM responses WHERE event_id = ?1 ORDER BY created_at, id",
+      "SELECT id, name FROM responses WHERE event_id = ?1 ORDER BY created_at, id",
     ).bind(eventId),
     env.DB.prepare(
-      `SELECT a.response_id, a.candidate_id, a.value
+      `SELECT a.response_id, a.candidate_id, a.value, a.comment
        FROM responses r JOIN answers a ON a.response_id = r.id
        WHERE r.event_id = ?1`,
     ).bind(eventId),
@@ -233,8 +238,10 @@ async function getEvent(request, env, eventId) {
     candidateResult.results.map((c) => [c.id, { "○": 0, "△": 0, "×": 0 }]),
   );
   const answersByResponse = new Map(responseResult.results.map((r) => [r.id, {}]));
+  const commentsByResponse = new Map(responseResult.results.map((r) => [r.id, {}]));
   for (const a of answerResult.results) {
     answersByResponse.get(a.response_id)[a.candidate_id] = a.value;
+    if (a.comment) commentsByResponse.get(a.response_id)[a.candidate_id] = a.comment;
     counts.get(a.candidate_id)[a.value]++;
   }
   const maxYes = Math.max(0, ...Array.from(counts.values(), (c) => c["○"]));
@@ -259,14 +266,14 @@ async function getEvent(request, env, eventId) {
     responses: responseResult.results.map((r) => ({
       id: r.id,
       name: r.name,
-      comment: r.comment ?? "",
       answers: answersByResponse.get(r.id),
+      comments: commentsByResponse.get(r.id),
     })),
   });
 }
 
-// POST /api/events/:id/responses  { name, answers: { 候補日ID: "○"|"△"|"×" }, comment?: "...", overwrite?: true }
-// 同じ名前で overwrite: true を送ると、既存の回答とコメントを上書きする（名前クリックでの編集用）。
+// POST /api/events/:id/responses  { name, answers: { 候補日ID: "○"|"△"|"×" }, comments?: { 候補日ID: "コメント" }, overwrite?: true }
+// コメントは候補日ごと（任意）。同じ名前で overwrite: true を送ると既存の回答を上書きする（名前クリックでの編集用）。
 async function createResponse(request, env, eventId) {
   const body = await readJsonObject(request);
 
@@ -277,7 +284,6 @@ async function createResponse(request, env, eventId) {
   if (!eventResult.results[0]) throw eventNotFound();
 
   const name = cleanText(body.name, "お名前", LIMITS.personName);
-  const comment = cleanComment(body.comment);
   const { answers } = body;
   if (answers === null || typeof answers !== "object" || Array.isArray(answers)) {
     throw badRequest("候補日ごとの回答を指定してください。");
@@ -293,6 +299,16 @@ async function createResponse(request, env, eventId) {
   if (entries.length !== candidateIds.size) {
     throw badRequest("すべての候補日に○・△・×で回答してください。");
   }
+  const rawComments = body.comments ?? {};
+  if (rawComments === null || typeof rawComments !== "object" || Array.isArray(rawComments)) {
+    throw badRequest("コメントは候補日ごとに指定してください。");
+  }
+  const comments = {};
+  for (const [candidateId, value] of Object.entries(rawComments)) {
+    if (!candidateIds.has(candidateId)) throw badRequest("存在しない候補日が指定されています。");
+    const text = cleanComment(value);
+    if (text) comments[candidateId] = text;
+  }
 
   const duplicateName = () =>
     new HttpError(409, "duplicate_name", `「${name}」さんの回答はすでに登録されています。`);
@@ -304,10 +320,7 @@ async function createResponse(request, env, eventId) {
   const responseId = existing ? existing.id : randomString(ROW_ID_LENGTH);
   const statements = [];
   if (existing) {
-    statements.push(
-      env.DB.prepare("UPDATE responses SET comment = ?1 WHERE id = ?2").bind(comment, responseId),
-      env.DB.prepare("DELETE FROM answers WHERE response_id = ?1").bind(responseId),
-    );
+    statements.push(env.DB.prepare("DELETE FROM answers WHERE response_id = ?1").bind(responseId));
   } else {
     const { count } = await env.DB.prepare(
       "SELECT COUNT(*) AS count FROM responses WHERE event_id = ?1",
@@ -323,15 +336,22 @@ async function createResponse(request, env, eventId) {
     }
     statements.push(
       env.DB.prepare(
-        "INSERT INTO responses (id, event_id, name, comment, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-      ).bind(responseId, eventId, name, comment, new Date().toISOString()),
+        "INSERT INTO responses (id, event_id, name, created_at) VALUES (?1, ?2, ?3, ?4)",
+      ).bind(responseId, eventId, name, new Date().toISOString()),
     );
   }
+  const answerRows = entries.map(([candidateId, value]) => ({
+    candidateId,
+    value,
+    comment: comments[candidateId] ?? "",
+  }));
   statements.push(
     env.DB.prepare(
-      `INSERT INTO answers (response_id, candidate_id, value)
-       SELECT ?1, key, value FROM json_each(?2)`,
-    ).bind(responseId, JSON.stringify(answers)),
+      `INSERT INTO answers (response_id, candidate_id, value, comment)
+       SELECT ?1, json_extract(value, '$.candidateId'), json_extract(value, '$.value'),
+              json_extract(value, '$.comment')
+       FROM json_each(?2)`,
+    ).bind(responseId, JSON.stringify(answerRows)),
   );
 
   try {
@@ -457,13 +477,20 @@ h2 { font-size: 1.1rem; margin: 0 0 12px; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
 .hint { color: var(--muted); font-size: .88rem; margin: 4px 0 12px; }
 .field-label { display: block; font-weight: 700; margin-bottom: 4px; }
-input[type=text], input[type=date], input[type=time], textarea {
+input[type=text], input[type=date], select, textarea {
   width: 100%; min-width: 0; min-height: 44px; padding: 8px 12px; font: inherit; font-size: 16px;
   border: 1px solid #8f9bad; border-radius: 8px; background: #fff; color: inherit;
 }
 textarea { min-height: 72px; resize: vertical; }
 input[readonly] { background: #eef2f8; }
-.comment-field { margin: 16px 0; }
+.answer-comment { margin-top: 8px; }
+.answer-comment input { min-height: 40px; font-size: .92rem; }
+.candidate-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  border: 1px solid var(--line); border-radius: 8px; padding: 6px 6px 6px 14px; margin-bottom: 8px; font-weight: 700;
+}
+.candidate-item button { min-height: 36px; padding: 4px 12px; }
+td .cell-comment { display: block; margin-top: 2px; font-size: .78rem; font-weight: 400; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 .edit-actions { display: flex; gap: 8px; margin-top: 8px; }
 .edit-actions > button { flex: 1; }
 #event-name { margin-bottom: 20px; }
@@ -516,7 +543,6 @@ button.person-name {
   color: var(--primary); font-weight: 700; text-decoration: underline; overflow-wrap: anywhere;
 }
 button.person-name:hover { background: #eef3ff; }
-td.comment { text-align: left; vertical-align: top; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 100px; max-width: 200px; font-size: .85rem; }
 th.date { position: sticky; left: 0; z-index: 1; text-align: left; min-width: 120px; max-width: 170px; overflow-wrap: anywhere; border-right: 1px solid var(--line); }
 tr.best > * { background: var(--best); }
 tr.decided > * { background: var(--decided); }
@@ -546,17 +572,15 @@ const HOME_BODY = `
     <label class="field-label" for="event-name">イベント名</label>
     <input type="text" id="event-name" maxlength="${LIMITS.eventName}" placeholder="例：忘年会" autocomplete="off">
     <span class="field-label" id="candidates-title">候補日</span>
-    <p class="hint">「12/20(日) 19:00〜」のように自由に入力できます（最大${LIMITS.candidates}個）。</p>
-    <div id="candidate-list" role="group" aria-labelledby="candidates-title"></div>
-    <button type="button" id="add-candidate">＋ 候補日を追加</button>
+    <p class="hint">カレンダーから日付を選んで追加してください。時刻は時間単位で選べます（省略可、最大${LIMITS.candidates}個）。</p>
     <div class="picker">
-      <p class="hint">カレンダーから選んで追加することもできます（時刻は省略可）。</p>
       <div class="row">
         <input type="date" id="pick-date" aria-label="日付">
-        <input type="time" id="pick-time" aria-label="開始時刻">
-        <button type="button" id="pick-add">日時を追加</button>
+        <select id="pick-hour" aria-label="開始時刻"></select>
+        <button type="button" id="pick-add">候補日を追加</button>
       </div>
     </div>
+    <div id="candidate-list" role="group" aria-labelledby="candidates-title"></div>
     <p class="error" id="create-error" role="alert"></p>
     <button type="submit" class="primary wide" id="create-submit">イベントを作成して保存</button>
   </form>
@@ -594,10 +618,6 @@ const EVENT_BODY = `
     <p class="hint" id="edit-hint" hidden>登録済みの内容を編集中です。名前は変更できません。</p>
     <p class="hint">○：参加できる　△：調整すれば可　×：参加できない</p>
     <div id="answer-list"></div>
-    <div class="comment-field">
-      <label class="field-label" for="person-comment">コメント（任意）</label>
-      <textarea id="person-comment" maxlength="${LIMITS.comment}" placeholder="例：19時以降なら参加できます"></textarea>
-    </div>
     <p class="error" id="answer-error" role="alert"></p>
     <button type="submit" class="primary wide" id="answer-submit">回答を送信</button>
     <div class="edit-actions" id="edit-actions" hidden>
@@ -688,57 +708,51 @@ function urlBox(url, label) {
 
 const HOME_JS = `
 const MAX_CANDIDATES = ${LIMITS.candidates};
-const MAX_LABEL = ${LIMITS.label};
 ` + String.raw`
 const list = $("candidate-list");
-const candidateInputs = () => Array.from(list.querySelectorAll("input"));
+const chosen = []; // 追加済みの候補日ラベル（カレンダー選択のみ）
 
-function updateRows() {
-  const inputs = candidateInputs();
-  inputs.forEach((input, i) => {
-    input.setAttribute("aria-label", "候補日" + (i + 1));
-    input.nextElementSibling.setAttribute("aria-label", "候補日" + (i + 1) + "を削除");
-    input.nextElementSibling.disabled = inputs.length === 1;
-  });
-  $("add-candidate").disabled = inputs.length >= MAX_CANDIDATES;
+// 時刻は時間単位のみ。「時刻なし」＋0時〜23時
+const hourSelect = $("pick-hour");
+hourSelect.append(h("option", { value: "" }, "時刻なし"));
+for (let hour = 0; hour < 24; hour++) {
+  hourSelect.append(h("option", { value: String(hour) }, hour + ":00〜"));
 }
 
-function addRow(value) {
-  if (candidateInputs().length >= MAX_CANDIDATES) {
-    toast("候補日は" + MAX_CANDIDATES + "個までです");
-    return null;
-  }
-  const input = h("input", { type: "text", maxlength: MAX_LABEL, placeholder: "例：12/20(日) 19:00〜", autocomplete: "off" });
-  input.value = value || "";
-  const row = h("div", { class: "row" }, input,
-    h("button", { type: "button", class: "danger", onclick: () => { row.remove(); updateRows(); } }, "削除"));
-  list.append(row);
-  updateRows();
-  return input;
+function renderCandidates() {
+  list.replaceChildren(...chosen.map((label, i) =>
+    h("div", { class: "candidate-item" },
+      h("span", null, label),
+      h("button", {
+        type: "button",
+        class: "danger",
+        "aria-label": label + "を削除",
+        onclick: () => { chosen.splice(i, 1); renderCandidates(); },
+      }, "削除"))));
+  $("pick-add").disabled = chosen.length >= MAX_CANDIDATES;
 }
-
-$("add-candidate").addEventListener("click", () => {
-  const input = addRow();
-  if (input) input.focus();
-});
 
 $("pick-add").addEventListener("click", () => {
   const date = $("pick-date").value;
   if (!date) {
     toast("日付を選んでください");
+    $("pick-date").focus();
+    return;
+  }
+  if (chosen.length >= MAX_CANDIDATES) {
+    toast("候補日は" + MAX_CANDIDATES + "個までです");
     return;
   }
   const [y, m, d] = date.split("-").map(Number);
   const weekday = "日月火水木金土"[new Date(y, m - 1, d).getDay()];
-  const time = $("pick-time").value;
-  const label = m + "/" + d + "(" + weekday + ")" + (time ? " " + time + "〜" : "");
-  if (candidateInputs().some((input) => input.value.trim() === label)) {
+  const hour = hourSelect.value;
+  const label = m + "/" + d + "(" + weekday + ")" + (hour === "" ? "" : " " + hour + ":00〜");
+  if (chosen.includes(label)) {
     toast("同じ候補日がすでにあります");
     return;
   }
-  const empty = candidateInputs().find((input) => !input.value.trim());
-  if (empty) empty.value = label;
-  else if (!addRow(label)) return;
+  chosen.push(label);
+  renderCandidates();
   toast(label + " を追加しました");
 });
 
@@ -748,15 +762,15 @@ $("create-form").addEventListener("submit", async (e) => {
   const submit = $("create-submit");
   error.textContent = "";
   const name = $("event-name").value.trim();
-  const candidates = candidateInputs().map((input) => input.value.trim()).filter(Boolean);
+  const candidates = chosen.slice();
   if (!name) {
     error.textContent = "イベント名を入力してください。";
     $("event-name").focus();
     return;
   }
   if (!candidates.length) {
-    error.textContent = "候補日を1つ以上入力してください。";
-    candidateInputs()[0].focus();
+    error.textContent = "候補日を1つ以上追加してください。";
+    $("pick-date").focus();
     return;
   }
   submit.disabled = true;
@@ -779,10 +793,9 @@ $("create-form").addEventListener("submit", async (e) => {
   }
 });
 
-for (let i = 0; i < 3; i++) addRow();
 `;
 
-const EVENT_JS = String.raw`
+const EVENT_JS = `const MAX_COMMENT = ${LIMITS.comment};\n` + String.raw`
 const CHOICES = [
   { value: "○", cls: "yes", text: "参加" },
   { value: "△", cls: "maybe", text: "調整" },
@@ -886,7 +899,16 @@ function renderAnswerForm() {
       h("div", { class: "choices" }, ...CHOICES.map((choice) =>
         h("label", { class: "choice " + choice.cls },
           h("input", { type: "radio", name: "answer-" + c.id, value: choice.value }),
-          h("span", null, h("b", null, choice.value), choice.text)))))));
+          h("span", null, h("b", null, choice.value), choice.text))))),
+      h("div", { class: "answer-comment" },
+        h("input", {
+          type: "text",
+          name: "comment-" + c.id,
+          maxlength: MAX_COMMENT,
+          placeholder: "コメント（任意）例：19時以降なら可",
+          "aria-label": c.label + "へのコメント",
+          autocomplete: "off",
+        })))));
 }
 
 function renderResults() {
@@ -917,17 +939,15 @@ function renderResults() {
       h("td", { class: "total" }, c.yes + "人"),
       ...responses.map((r) => {
         const value = r.answers[c.id];
-        return h("td", { class: classOf[value] || "" }, value || "－");
+        const comment = r.comments && r.comments[c.id];
+        return h("td", { class: classOf[value] || "" }, value || "－",
+          comment && h("span", { class: "cell-comment" }, comment));
       }));
   });
-  const commentRow = h("tr", null,
-    h("th", { class: "date", scope: "row" }, "コメント"),
-    h("td", null, ""),
-    ...responses.map((r) => h("td", { class: "comment" }, r.comment || "－")));
   $("results").replaceChildren(
     h("p", { class: "hint" }, "回答者 " + responses.length + "人。○が最も多い日に「★最多」を表示しています。自分の名前をクリックすると、回答とコメントを編集できます。"),
     h("div", { class: "table-wrap", tabindex: "0", role: "region", "aria-label": "集計表" },
-      h("table", null, h("thead", null, head), h("tbody", null, ...rows, commentRow))));
+      h("table", null, h("thead", null, head), h("tbody", null, ...rows))));
 }
 
 // 集計表の名前クリックで、その人の回答をフォームに読み込んで編集できるようにする（パスワードなし）
@@ -939,8 +959,9 @@ function startEdit(response) {
   for (const c of current.candidates) {
     const radios = document.querySelectorAll('input[name="answer-' + c.id + '"]');
     radios.forEach((radio) => { radio.checked = radio.value === response.answers[c.id]; });
+    const commentInput = document.querySelector('input[name="comment-' + c.id + '"]');
+    if (commentInput) commentInput.value = (response.comments && response.comments[c.id]) || "";
   }
-  $("person-comment").value = response.comment || "";
   $("answer-title").textContent = response.name + "さんの回答を編集";
   $("answer-submit").textContent = "回答を更新";
   $("edit-hint").hidden = false;
@@ -981,19 +1002,24 @@ $("answer-form").addEventListener("submit", async (e) => {
     }
     answers[c.id] = checked.value;
   }
-  const comment = $("person-comment").value.trim();
+  const comments = {};
+  for (const c of current.candidates) {
+    const input = form.querySelector('input[name="comment-' + c.id + '"]');
+    const text = input ? input.value.trim() : "";
+    if (text) comments[c.id] = text;
+  }
   const isEditing = editingName === name;
   submit.disabled = true;
   try {
     try {
-      await postJson(apiBase + "/responses", { name, answers, comment, overwrite: isEditing });
+      await postJson(apiBase + "/responses", { name, answers, comments, overwrite: isEditing });
     } catch (err) {
       if (err.code !== "duplicate_name") throw err;
       if (!confirm(err.message + "\nご本人の回答を修正する場合は「OK」で上書きします。別の方の場合は「キャンセル」を押し、区別できる名前に変えてください。")) {
         error.textContent = "まだ送信していません。区別できる名前に変えて送信してください。";
         return;
       }
-      await postJson(apiBase + "/responses", { name, answers, comment, overwrite: true });
+      await postJson(apiBase + "/responses", { name, answers, comments, overwrite: true });
     }
     form.reset();
     endEdit();
