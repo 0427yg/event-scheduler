@@ -9,7 +9,18 @@ const LIMITS = {
   candidates: 30, // 1イベントの候補日数
   responses: 200, // 1イベントの回答者数
   bodyBytes: 32 * 1024,
+  recoveryPasswordMin: 8, // 復旧用パスワードの最小文字数
+  recoveryPasswordMax: 64, // 復旧用パスワードの最大文字数
 };
+
+// イベントは作成から90日で自動削除する（毎日の定期実行で削除。期限切れは即座に「見つかりません」扱い）
+const RETENTION_DAYS = 90;
+const RETENTION_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000;
+
+// 復旧用パスワード：PBKDF2でハッシュ化し、連続で間違えたら一定時間ロックする
+const PBKDF2_ITERATIONS = 20000;
+const RECOVERY_MAX_FAILURES = 5;
+const RECOVERY_LOCK_MINUTES = 15;
 
 const ANSWER_VALUES = ["○", "△", "×"];
 
@@ -37,7 +48,34 @@ export default {
       );
     }
   },
+
+  // wrangler.toml の [triggers] crons で毎日1回実行し、期限切れのイベントを削除する
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(deleteExpiredEvents(env));
+  },
 };
+
+// 作成から RETENTION_DAYS 日を過ぎたイベントを削除する。
+// 候補日・回答・コメントは外部キーの ON DELETE CASCADE で一緒に消える。
+async function deleteExpiredEvents(env) {
+  const result = await env.DB.prepare("DELETE FROM events WHERE created_at < ?1")
+    .bind(expiryCutoff())
+    .run();
+  console.log("期限切れイベントを削除しました（候補日・回答を含む " + (result.meta?.changes ?? 0) + " 行）");
+}
+
+// これより前に作成されたイベントは期限切れ（ISO 8601 の文字列は辞書順で比較できる）
+function expiryCutoff() {
+  return new Date(Date.now() - RETENTION_MS).toISOString();
+}
+
+function expiresAtOf(createdAt) {
+  return new Date(Date.parse(createdAt) + RETENTION_MS).toISOString();
+}
+
+function isExpired(event) {
+  return event.created_at < expiryCutoff();
+}
 
 // ---------------------------------------------------------------------------
 // 共通処理
@@ -87,6 +125,60 @@ async function isValidAdminToken(token, storedHash) {
     diff |= hash.charCodeAt(i) ^ storedHash.charCodeAt(i);
   }
   return diff === 0;
+}
+
+function randomHex(bytes) {
+  return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+// 復旧用パスワードを PBKDF2-SHA256 でハッシュ化する（16進文字列を返す）
+async function hashRecoveryPassword(password, saltHex) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const salt = new Uint8Array(saltHex.match(/../g).map((x) => parseInt(x, 16)));
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt, iterations: PBKDF2_ITERATIONS },
+    key,
+    256,
+  );
+  return Array.from(new Uint8Array(bits), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function timingSafeEqualHex(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+// 復旧用パスワードを検証する（空白の整形はしない。前後の空白もパスワードの一部として扱う）
+function cleanRecoveryPassword(value) {
+  if (typeof value !== "string") throw badRequest("復旧用パスワードを入力してください。");
+  const length = [...value].length;
+  if (length < LIMITS.recoveryPasswordMin || length > LIMITS.recoveryPasswordMax) {
+    throw badRequest(
+      `復旧用パスワードは${LIMITS.recoveryPasswordMin}〜${LIMITS.recoveryPasswordMax}文字で入力してください。`,
+    );
+  }
+  return value;
+}
+
+async function makeRecoveryHash(password) {
+  const salt = randomHex(16);
+  return { salt, hash: await hashRecoveryPassword(password, salt) };
+}
+
+async function requireAdmin(request, event) {
+  if (!(await isValidAdminToken(request.headers.get("X-Admin-Token"), event.admin_token_hash))) {
+    throw new HttpError(403, "forbidden", "この操作には正しい管理用URLが必要です。");
+  }
 }
 
 async function readJsonObject(request) {
@@ -149,7 +241,9 @@ async function handleApi(request, env, url) {
     return createEvent(request, env, url);
   }
 
-  const match = pathname.match(/^\/api\/events\/([a-z0-9]+)(?:\/(responses|decide))?$/);
+  const match = pathname.match(
+    /^\/api\/events\/([a-z0-9]+)(?:\/(responses|decide|recover|recovery-password))?$/,
+  );
   if (!match) throw new HttpError(404, "not_found", "指定されたAPIは存在しません。");
 
   const [, eventId, action] = match;
@@ -158,9 +252,16 @@ async function handleApi(request, env, url) {
     return getEvent(request, env, eventId);
   }
   requireMethod(request, "POST");
-  return action === "responses"
-    ? createResponse(request, env, eventId)
-    : decideEvent(request, env, eventId);
+  switch (action) {
+    case "responses":
+      return createResponse(request, env, eventId);
+    case "decide":
+      return decideEvent(request, env, eventId);
+    case "recover":
+      return recoverAdminUrl(request, env, eventId, url);
+    default:
+      return setRecoveryPassword(request, env, eventId);
+  }
 }
 
 function requireMethod(request, method) {
@@ -173,6 +274,9 @@ function requireMethod(request, method) {
 async function createEvent(request, env, url) {
   const body = await readJsonObject(request);
   const name = cleanText(body.name, "イベント名", LIMITS.eventName);
+  // 復旧用パスワードは任意。設定すると、管理用URLを失くしても再発行できる
+  const hasRecovery = body.recoveryPassword !== undefined && body.recoveryPassword !== null && body.recoveryPassword !== "";
+  const recovery = hasRecovery ? await makeRecoveryHash(cleanRecoveryPassword(body.recoveryPassword)) : null;
 
   if (!Array.isArray(body.candidates) || body.candidates.length === 0) {
     throw badRequest("候補日を1つ以上入力してください。");
@@ -193,13 +297,22 @@ async function createEvent(request, env, url) {
   const id = randomString(EVENT_ID_LENGTH);
   const adminToken = randomString(ADMIN_TOKEN_LENGTH);
   const candidates = labels.map((label) => ({ id: randomString(ROW_ID_LENGTH), label }));
+  const createdAt = new Date().toISOString();
 
   // 複数行は json_each でまとめて挿入し、D1のクエリ数・バインド数の上限を避ける。
   // batch は1つのトランザクションとして実行される。
   await env.DB.batch([
     env.DB.prepare(
-      "INSERT INTO events (id, name, admin_token_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
-    ).bind(id, name, await sha256Hex(adminToken), new Date().toISOString()),
+      `INSERT INTO events (id, name, admin_token_hash, created_at, recovery_salt, recovery_hash)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+    ).bind(
+      id,
+      name,
+      await sha256Hex(adminToken),
+      createdAt,
+      recovery ? recovery.salt : null,
+      recovery ? recovery.hash : null,
+    ),
     env.DB.prepare(
       `INSERT INTO candidates (id, event_id, label, sort_order)
        SELECT json_extract(value, '$.id'), ?1, json_extract(value, '$.label'), key
@@ -209,7 +322,16 @@ async function createEvent(request, env, url) {
 
   const participantUrl = `${url.origin}/e/${id}`;
   return json(
-    { id, adminToken, participantUrl, adminUrl: `${participantUrl}?admin=${adminToken}` },
+    {
+      id,
+      name,
+      adminToken,
+      participantUrl,
+      adminUrl: `${participantUrl}?admin=${adminToken}`,
+      createdAt,
+      expiresAt: expiresAtOf(createdAt),
+      hasRecoveryPassword: Boolean(recovery),
+    },
     201,
   );
 }
@@ -232,7 +354,8 @@ async function getEvent(request, env, eventId) {
   ]);
 
   const event = eventResult.results[0];
-  if (!event) throw eventNotFound();
+  if (!event || isExpired(event)) throw eventNotFound();
+  const isAdmin = await isValidAdminToken(request.headers.get("X-Admin-Token"), event.admin_token_hash);
 
   const counts = new Map(
     candidateResult.results.map((c) => [c.id, { "○": 0, "△": 0, "×": 0 }]),
@@ -250,8 +373,11 @@ async function getEvent(request, env, eventId) {
     id: event.id,
     name: event.name,
     createdAt: event.created_at,
+    expiresAt: expiresAtOf(event.created_at),
     decidedCandidateId: event.decided_candidate_id,
-    isAdmin: await isValidAdminToken(request.headers.get("X-Admin-Token"), event.admin_token_hash),
+    isAdmin,
+    // 復旧用パスワードの設定有無は開催者にだけ返す
+    hasRecoveryPassword: isAdmin ? Boolean(event.recovery_hash) : undefined,
     candidates: candidateResult.results.map((c) => {
       const count = counts.get(c.id);
       return {
@@ -278,10 +404,10 @@ async function createResponse(request, env, eventId) {
   const body = await readJsonObject(request);
 
   const [eventResult, candidateResult] = await env.DB.batch([
-    env.DB.prepare("SELECT id FROM events WHERE id = ?1").bind(eventId),
+    env.DB.prepare("SELECT id, created_at FROM events WHERE id = ?1").bind(eventId),
     env.DB.prepare("SELECT id FROM candidates WHERE event_id = ?1").bind(eventId),
   ]);
-  if (!eventResult.results[0]) throw eventNotFound();
+  if (!eventResult.results[0] || isExpired(eventResult.results[0])) throw eventNotFound();
 
   const name = cleanText(body.name, "お名前", LIMITS.personName);
   const { answers } = body;
@@ -366,13 +492,11 @@ async function createResponse(request, env, eventId) {
 
 // POST /api/events/:id/decide  { candidateId: "..." | null }  要 X-Admin-Token ヘッダー
 async function decideEvent(request, env, eventId) {
-  const event = await env.DB.prepare("SELECT admin_token_hash FROM events WHERE id = ?1")
+  const event = await env.DB.prepare("SELECT admin_token_hash, created_at FROM events WHERE id = ?1")
     .bind(eventId)
     .first();
-  if (!event) throw eventNotFound();
-  if (!(await isValidAdminToken(request.headers.get("X-Admin-Token"), event.admin_token_hash))) {
-    throw new HttpError(403, "forbidden", "この操作には正しい管理用URLが必要です。");
-  }
+  if (!event || isExpired(event)) throw eventNotFound();
+  await requireAdmin(request, event);
 
   const { candidateId } = await readJsonObject(request);
   if (candidateId !== null) {
@@ -391,6 +515,85 @@ async function decideEvent(request, env, eventId) {
     .bind(candidateId, eventId)
     .run();
   return json({ decidedCandidateId: candidateId });
+}
+
+// POST /api/events/:id/recover  { password }
+// 復旧用パスワードが正しければ管理トークンを作り直し、新しい管理用URLを返す（古い管理用URLは無効になる）。
+async function recoverAdminUrl(request, env, eventId, url) {
+  const { password } = await readJsonObject(request);
+  const event = await env.DB.prepare(
+    `SELECT created_at, recovery_salt, recovery_hash, recovery_failures, recovery_locked_until
+     FROM events WHERE id = ?1`,
+  )
+    .bind(eventId)
+    .first();
+  if (!event || isExpired(event)) throw eventNotFound();
+  if (!event.recovery_hash) {
+    throw new HttpError(
+      400,
+      "no_recovery_password",
+      "このイベントには復旧用パスワードが設定されていないため、管理用URLを再発行できません。",
+    );
+  }
+  const now = new Date();
+  if (event.recovery_locked_until && event.recovery_locked_until > now.toISOString()) {
+    throw new HttpError(
+      429,
+      "locked",
+      `パスワードを${RECOVERY_MAX_FAILURES}回間違えたため、一時的にロックしています。${RECOVERY_LOCK_MINUTES}分ほど待ってから再度お試しください。`,
+    );
+  }
+  if (typeof password !== "string" || !password) {
+    throw badRequest("復旧用パスワードを入力してください。");
+  }
+  if ([...password].length > LIMITS.recoveryPasswordMax) {
+    throw badRequest("復旧用パスワードが正しくありません。");
+  }
+
+  const hash = await hashRecoveryPassword(password, event.recovery_salt);
+  if (!timingSafeEqualHex(hash, event.recovery_hash)) {
+    // 失敗回数を数え、上限に達したらロックして回数をリセットする
+    const lockUntil = new Date(now.getTime() + RECOVERY_LOCK_MINUTES * 60 * 1000).toISOString();
+    await env.DB.prepare(
+      `UPDATE events SET
+         recovery_locked_until = CASE WHEN recovery_failures + 1 >= ?2 THEN ?3 ELSE recovery_locked_until END,
+         recovery_failures = CASE WHEN recovery_failures + 1 >= ?2 THEN 0 ELSE recovery_failures + 1 END
+       WHERE id = ?1`,
+    )
+      .bind(eventId, RECOVERY_MAX_FAILURES, lockUntil)
+      .run();
+    throw new HttpError(403, "wrong_password", "復旧用パスワードが正しくありません。");
+  }
+
+  const adminToken = randomString(ADMIN_TOKEN_LENGTH);
+  await env.DB.prepare(
+    `UPDATE events SET admin_token_hash = ?2, recovery_failures = 0, recovery_locked_until = NULL
+     WHERE id = ?1`,
+  )
+    .bind(eventId, await sha256Hex(adminToken))
+    .run();
+  const participantUrl = `${url.origin}/e/${eventId}`;
+  return json({ adminToken, adminUrl: `${participantUrl}?admin=${adminToken}` });
+}
+
+// POST /api/events/:id/recovery-password  { password }  要 X-Admin-Token ヘッダー
+// 復旧用パスワードを設定・変更する（作成時に設定しなかったイベントも、あとから設定できる）。
+async function setRecoveryPassword(request, env, eventId) {
+  const event = await env.DB.prepare("SELECT admin_token_hash, created_at FROM events WHERE id = ?1")
+    .bind(eventId)
+    .first();
+  if (!event || isExpired(event)) throw eventNotFound();
+  await requireAdmin(request, event);
+
+  const { password } = await readJsonObject(request);
+  const { salt, hash } = await makeRecoveryHash(cleanRecoveryPassword(password));
+  await env.DB.prepare(
+    `UPDATE events SET recovery_salt = ?2, recovery_hash = ?3, recovery_failures = 0, recovery_locked_until = NULL
+     WHERE id = ?1`,
+  )
+    .bind(eventId, salt, hash)
+    .run();
+  return json({ hasRecoveryPassword: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -477,7 +680,7 @@ h2 { font-size: 1.1rem; margin: 0 0 12px; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
 .hint { color: var(--muted); font-size: .88rem; margin: 4px 0 12px; }
 .field-label { display: block; font-weight: 700; margin-bottom: 4px; }
-input[type=text], input[type=date], select, textarea {
+input[type=text], input[type=password], input[type=date], select, textarea {
   width: 100%; min-width: 0; min-height: 44px; padding: 8px 12px; font: inherit; font-size: 16px;
   border: 1px solid #8f9bad; border-radius: 8px; background: #fff; color: inherit;
 }
@@ -558,6 +761,14 @@ td.total { font-weight: 800; white-space: nowrap; }
 .decide-row .info { min-width: 0; overflow-wrap: anywhere; }
 .decide-row button { flex: none; }
 .admin { border: 2px solid var(--primary); }
+.my-event { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid var(--line); padding: 10px 0; }
+.my-event .info { min-width: 0; overflow-wrap: anywhere; }
+.my-event .info a { font-weight: 700; }
+.my-event .meta { display: block; color: var(--muted); font-size: .82rem; }
+.my-event button { flex: none; min-height: 36px; padding: 4px 12px; }
+.expiry { color: var(--muted); font-size: .88rem; margin: -8px 4px 16px; }
+details.recover summary { cursor: pointer; font-weight: 700; color: var(--primary); }
+details.recover[open] summary { margin-bottom: 12px; }
 #toast {
   position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: calc(100% - 32px);
   background: #1f2937; color: #fff; padding: 10px 18px; border-radius: 8px; opacity: 0; pointer-events: none; transition: opacity .2s;
@@ -568,6 +779,11 @@ td.total { font-weight: 800; white-space: nowrap; }
 const HOME_BODY = `
 <div id="create-view">
   <h1>イベントの開会日を、みんなで決めよう</h1>
+  <section id="my-events" class="card" hidden>
+    <h2>作成したイベント（この端末）</h2>
+    <p class="hint">この端末のブラウザで作成・管理したイベントです。管理用URLを失くしても、ここから開けます。イベントは作成から${RETENTION_DAYS}日で自動削除されます。</p>
+    <div id="my-event-list"></div>
+  </section>
   <form id="create-form" class="card" novalidate>
     <label class="field-label" for="event-name">イベント名</label>
     <input type="text" id="event-name" maxlength="${LIMITS.eventName}" placeholder="例：忘年会" autocomplete="off">
@@ -581,6 +797,9 @@ const HOME_BODY = `
       </div>
     </div>
     <div id="candidate-list" role="group" aria-labelledby="candidates-title"></div>
+    <label class="field-label" for="recovery-password">復旧用パスワード（任意）</label>
+    <input type="password" id="recovery-password" maxlength="${LIMITS.recoveryPasswordMax}" autocomplete="new-password" placeholder="${LIMITS.recoveryPasswordMin}文字以上">
+    <p class="hint">設定しておくと、管理用URLを失くしても別の端末からパスワードで再発行できます。参加者には教えないでください。</p>
     <p class="error" id="create-error" role="alert"></p>
     <button type="submit" class="primary wide" id="create-submit">イベントを作成して保存</button>
   </form>
@@ -594,9 +813,11 @@ const HOME_BODY = `
   </section>
   <section class="card admin">
     <h2>🔑 管理用URL（開催者だけが保管）</h2>
-    <p class="notice">開会日の確定・変更・解除に使います。<strong>参加者には共有しないでください。</strong>このURLは再表示できません。この画面を閉じる前に必ず控えてください。</p>
+    <p class="notice">開会日の確定・変更・解除に使います。<strong>参加者には共有しないでください。</strong>この画面を閉じる前に控えておいてください。</p>
     <div id="admin-url"></div>
+    <p class="hint">管理用URLはこの端末のブラウザにも保存しました（トップページの「作成したイベント」から開けます）。<span id="recovery-note"></span></p>
   </section>
+  <p class="expiry" id="done-expiry"></p>
 </div>
 <noscript><p class="card">このアプリを使うにはJavaScriptを有効にしてください。</p></noscript>`;
 
@@ -608,7 +829,8 @@ const EVENT_BODY = `
 </div>
 <div id="event-view" hidden>
   <h1 id="event-title"></h1>
-  <p id="admin-warning" class="notice" hidden>管理用URLのトークンが正しくないため、参加者として表示しています。開会日を確定するには、作成時に発行された管理用URLを開いてください。</p>
+  <p class="expiry" id="event-expiry"></p>
+  <p id="admin-warning" class="notice" hidden>管理用URLのトークンが正しくないため、参加者として表示しています。管理用URLを再発行した場合、古いURLは使えません。開会日を確定するには、最新の管理用URLを開いてください。</p>
   <div id="decided"></div>
   <div id="admin-panel"></div>
   <form id="answer-form" class="card" novalidate>
@@ -630,6 +852,18 @@ const EVENT_BODY = `
       <button type="button" id="refresh">最新に更新</button>
     </div>
     <div id="results"></div>
+  </section>
+  <section class="card" id="recover-section" hidden>
+    <details class="recover">
+      <summary>開催者の方へ：管理用URLを失くした場合</summary>
+      <form id="recover-form" novalidate>
+        <p class="hint">イベント作成時（または開催者メニュー）で設定した復旧用パスワードを入力すると、管理用URLを再発行します。再発行すると、これまでの管理用URLは使えなくなります。</p>
+        <label class="field-label" for="recover-password">復旧用パスワード</label>
+        <input type="password" id="recover-password" maxlength="${LIMITS.recoveryPasswordMax}" autocomplete="current-password">
+        <p class="error" id="recover-error" role="alert"></p>
+        <button type="submit" class="wide" id="recover-submit">管理用URLを再発行</button>
+      </form>
+    </details>
   </section>
 </div>
 <noscript><p class="card">このアプリを使うにはJavaScriptを有効にしてください。</p></noscript>`;
@@ -687,6 +921,44 @@ function toast(message) {
   toastTimer = setTimeout(() => $("toast").classList.remove("show"), 2800);
 }
 
+// 作成・管理したイベントを、この端末のブラウザ（localStorage）に保存する
+const MY_EVENTS_KEY = "event-scheduler:my-events";
+
+function loadMyEvents() {
+  try {
+    const list = JSON.parse(localStorage.getItem(MY_EVENTS_KEY) || "[]");
+    if (!Array.isArray(list)) return [];
+    const now = new Date().toISOString();
+    return list.filter((e) => e && e.id && e.adminToken && (!e.expiresAt || e.expiresAt > now));
+  } catch {
+    return [];
+  }
+}
+
+function writeMyEvents(list) {
+  try {
+    localStorage.setItem(MY_EVENTS_KEY, JSON.stringify(list));
+    return true;
+  } catch {
+    return false; // プライベートブラウズなどで保存できない場合
+  }
+}
+
+function saveMyEvent(entry) {
+  const list = loadMyEvents().filter((e) => e.id !== entry.id);
+  list.unshift(entry);
+  return writeMyEvents(list);
+}
+
+function removeMyEvent(id) {
+  writeMyEvents(loadMyEvents().filter((e) => e.id !== id));
+}
+
+function formatDate(iso) {
+  const d = new Date(iso);
+  return d.getFullYear() + "/" + (d.getMonth() + 1) + "/" + d.getDate();
+}
+
 function urlBox(url, label) {
   const input = h("input", { type: "text", readonly: true, value: url, "aria-label": label });
   input.addEventListener("focus", () => input.select());
@@ -708,6 +980,7 @@ function urlBox(url, label) {
 
 const HOME_JS = `
 const MAX_CANDIDATES = ${LIMITS.candidates};
+const RECOVERY_MIN = ${LIMITS.recoveryPasswordMin};
 ` + String.raw`
 const list = $("candidate-list");
 const chosen = []; // 追加済みの候補日ラベル（カレンダー選択のみ）
@@ -756,12 +1029,35 @@ $("pick-add").addEventListener("click", () => {
   toast(label + " を追加しました");
 });
 
+function renderMyEvents() {
+  const events = loadMyEvents();
+  $("my-events").hidden = events.length === 0;
+  $("my-event-list").replaceChildren(...events.map((ev) =>
+    h("div", { class: "my-event" },
+      h("div", { class: "info" },
+        h("a", { href: "/e/" + ev.id + "?admin=" + ev.adminToken }, ev.name),
+        h("span", { class: "meta" },
+          "作成 " + formatDate(ev.createdAt) + "　自動削除 " + formatDate(ev.expiresAt))),
+      h("button", {
+        type: "button",
+        class: "danger",
+        "aria-label": ev.name + "を一覧から外す",
+        onclick: () => {
+          if (!confirm("「" + ev.name + "」をこの一覧から外しますか？\nイベント自体は削除されません。管理用URLを控えていない場合、復旧用パスワードがないと管理できなくなります。")) return;
+          removeMyEvent(ev.id);
+          renderMyEvents();
+        },
+      }, "一覧から外す"))));
+}
+renderMyEvents();
+
 $("create-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const error = $("create-error");
   const submit = $("create-submit");
   error.textContent = "";
   const name = $("event-name").value.trim();
+  const recoveryPassword = $("recovery-password").value;
   const candidates = chosen.slice();
   if (!name) {
     error.textContent = "イベント名を入力してください。";
@@ -773,9 +1069,25 @@ $("create-form").addEventListener("submit", async (e) => {
     $("pick-date").focus();
     return;
   }
+  if (recoveryPassword && recoveryPassword.length < RECOVERY_MIN) {
+    error.textContent = "復旧用パスワードは" + RECOVERY_MIN + "文字以上にしてください（不要なら空欄のまま）。";
+    $("recovery-password").focus();
+    return;
+  }
   submit.disabled = true;
   try {
-    const result = await postJson("/api/events", { name, candidates });
+    const result = await postJson("/api/events", { name, candidates, recoveryPassword: recoveryPassword || undefined });
+    saveMyEvent({
+      id: result.id,
+      name: result.name,
+      adminToken: result.adminToken,
+      createdAt: result.createdAt,
+      expiresAt: result.expiresAt,
+    });
+    $("recovery-note").textContent = result.hasRecoveryPassword
+      ? "復旧用パスワードを設定したので、別の端末からも再発行できます。"
+      : "復旧用パスワードは未設定です。あとから開催者メニューで設定できます。";
+    $("done-expiry").textContent = "このイベントは " + formatDate(result.expiresAt) + " に自動削除されます（作成から90日）。";
     $("participant-url").replaceChildren(
       urlBox(result.participantUrl, "参加者用URL"),
       h("a", { href: result.participantUrl, target: "_blank", rel: "noopener" }, "参加者用ページを開く"));
@@ -796,6 +1108,7 @@ $("create-form").addEventListener("submit", async (e) => {
 `;
 
 const EVENT_JS = `const MAX_COMMENT = ${LIMITS.comment};
+const RECOVERY_MIN = ${LIMITS.recoveryPasswordMin};
 ` + String.raw`
 const CHOICES = [
   { value: "○", cls: "yes", text: "参加" },
@@ -816,7 +1129,19 @@ async function load() {
   current = data;
   document.title = data.name + " | イベント日程調整";
   $("event-title").textContent = data.name;
+  $("event-expiry").textContent = "このイベントは " + formatDate(data.expiresAt) + " に自動削除されます。";
   $("admin-warning").hidden = adminToken === null || data.isAdmin;
+  $("recover-section").hidden = data.isAdmin;
+  if (adminToken) {
+    if (data.isAdmin) {
+      // 管理用URLを開いたら、この端末に保存しておく（失くしてもトップページから開ける）
+      saveMyEvent({ id: data.id, name: data.name, adminToken, createdAt: data.createdAt, expiresAt: data.expiresAt });
+    } else {
+      // 再発行などで無効になった管理用URLは、保存一覧から外す
+      const saved = loadMyEvents().find((e) => e.id === data.id);
+      if (saved && saved.adminToken === adminToken) removeMyEvent(data.id);
+    }
+  }
   renderDecided();
   renderAdmin();
   renderResults();
@@ -873,8 +1198,67 @@ function renderAdmin() {
     h("span", { class: "field-label" }, "参加者用URL（こちらを共有）"),
     urlBox(location.origin + "/e/" + eventId, "参加者用URL"),
     h("span", { class: "field-label" }, "開会日の確定"),
-    ...rows));
+    ...rows,
+    h("span", { class: "field-label" }, "復旧用パスワード"),
+    h("p", { class: "hint" }, current.hasRecoveryPassword
+      ? "設定済みです。管理用URLを失くしても、参加者用ページの下にある「管理用URLを失くした場合」から再発行できます。変更する場合は新しいパスワードを入力してください。"
+      : "未設定です。設定しておくと、管理用URLを失くしても別の端末から再発行できます。"),
+    h("div", { class: "row" },
+      h("input", {
+        type: "password",
+        id: "new-recovery-password",
+        maxlength: "64",
+        autocomplete: "new-password",
+        placeholder: RECOVERY_MIN + "文字以上",
+        "aria-label": "新しい復旧用パスワード",
+      }),
+      h("button", { type: "button", onclick: setRecovery },
+        current.hasRecoveryPassword ? "変更" : "設定")),
+    h("p", { class: "hint" }, "このイベントは " + formatDate(current.expiresAt) + " に自動削除されます（作成から90日）。")));
 }
+
+async function setRecovery(e) {
+  const button = e.currentTarget;
+  const input = $("new-recovery-password");
+  const password = input.value;
+  if (password.length < RECOVERY_MIN) {
+    toast("復旧用パスワードは" + RECOVERY_MIN + "文字以上にしてください");
+    input.focus();
+    return;
+  }
+  button.disabled = true;
+  try {
+    await postJson(apiBase + "/recovery-password", { password }, adminHeaders);
+    toast("復旧用パスワードを設定しました");
+    await load();
+  } catch (err) {
+    toast(err.message);
+    button.disabled = false;
+  }
+}
+
+$("recover-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const error = $("recover-error");
+  const submit = $("recover-submit");
+  const password = $("recover-password").value;
+  error.textContent = "";
+  if (!password) {
+    error.textContent = "復旧用パスワードを入力してください。";
+    $("recover-password").focus();
+    return;
+  }
+  if (!confirm("管理用URLを再発行しますか？\nこれまでの管理用URLは使えなくなります。")) return;
+  submit.disabled = true;
+  try {
+    const result = await postJson(apiBase + "/recover", { password });
+    toast("管理用URLを再発行しました");
+    location.replace(result.adminUrl); // 新しい管理用URLで開き直す（この端末にも保存される）
+  } catch (err) {
+    error.textContent = err.message;
+    submit.disabled = false;
+  }
+});
 
 async function decide(candidate) {
   const message = candidate

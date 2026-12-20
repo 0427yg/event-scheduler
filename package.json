@@ -11,7 +11,9 @@
     "check": "node --check src/index.js",
     "db:create": "wrangler d1 create event-scheduler-db",
     "db:schema:local": "wrangler d1 execute event-scheduler-db --local --file=./schema.sql",
-    "db:schema:remote": "wrangler d1 execute event-scheduler-db --remote --file=./schema.sql"
+    "db:schema:remote": "wrangler d1 execute event-scheduler-db --remote --file=./schema.sql",
+    "db:migrate:local": "wrangler d1 execute event-scheduler-db --local --file=./migrations/2026-12-recovery-and-expiry.sql",
+    "db:migrate:remote": "wrangler d1 execute event-scheduler-db --remote --file=./migrations/2026-12-recovery-and-expiry.sql"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

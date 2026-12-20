@@ -6,3 +6,7 @@ compatibility_date = "2025-09-01"
 binding = "DB"
 database_name = "event-scheduler-db"
 database_id = "36a07a5a-4ee6-46e5-97fa-d1ee1bf94f27"
+
+# 毎日 3:17（UTC。日本時間 12:17）に、作成から90日を過ぎたイベントを削除する
+[triggers]
+crons = ["17 3 * * *"]
