@@ -77,6 +77,8 @@ npm run dev               # 表示されたURL（通常 http://localhost:8787）
 
 ## デプロイ手順
 
+本番環境は Cloudflare Workers Builds でこのリポジトリに接続済みのため、`main` へ push すると自動でデプロイされます（Deploy command: `npx wrangler deploy`）。ただしデータベースのスキーマ変更（移行SQL）は自動実行されないので、列追加などを伴う変更では push の前に移行を手動で実行してください。以下の手順は初回構築や手動デプロイ用です。
+
 1. [Cloudflare](https://dash.cloudflare.com/sign-up) でアカウントを作成します（無料プランで可）。
 2. 依存関係をインストールしてログインします。
 
